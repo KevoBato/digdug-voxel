@@ -28,7 +28,7 @@ const COUNTER_RGB: u32 = 0x60FF60;
 // `--3d-4k` lets the 3D views draw up to 3840x2160 with `--cpu` (they stop at
 // 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [F10] FPS";
+    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel Dig Dug  [F10] FPS";
 
 fn window_title(renderer: &ModeRenderer) -> String {
     let extra = match renderer.mode {
@@ -745,6 +745,9 @@ fn main() {
         }
         if window.is_key_pressed(Key::M, KeyRepeat::No) {
             renderer.show_map = !renderer.show_map;
+        }
+        if window.is_key_pressed(Key::V, KeyRepeat::No) {
+            renderer.voxel_figures = !renderer.voxel_figures;
         }
         if window.is_key_pressed(Key::T, KeyRepeat::No) {
             renderer.relative_controls = !renderer.relative_controls;

@@ -44,12 +44,15 @@ mod stub {
 
 #[cfg(windows)]
 mod windows {
+    use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr};
+    use std::sync::Arc;
 
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
     use windows_sys::Win32::Graphics::OpenGL::*;
 
+    use crate::figures::{Figure, Model};
     use crate::modes::{strip_on_black, Heightfield, Overlay, Plan};
     use crate::scene::{EYE_BLACK, FIELD_ROWS, FIELD_TOP, H, W};
     use crate::terrain_mesh;
@@ -107,6 +110,7 @@ mod windows {
         glLinkProgram: fn(u32);
         glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
         glUniform1i: fn(i32, i32);
+        glUniform1f: fn(i32, f32);
         glUniform2f: fn(i32, f32, f32);
         glUniform3f: fn(i32, f32, f32, f32);
         glUniform4f: fn(i32, f32, f32, f32, f32);
@@ -188,6 +192,43 @@ void main() {
     float t = pow(max((dist - haze.x) / (haze.y - haze.x), 0.0), 1.4);
     colour = vec4(mix(scaled(c, shade), fog, min(t, 1.0)), 1.0);
 }";
+
+    const FIGURE_VERTEX: &str = "#version 330
+layout(location=0) in vec3 corner;
+layout(location=1) in float side;
+layout(location=2) in vec3 rgb;
+uniform vec3 at;
+uniform vec3 ahead;
+uniform vec3 left;
+uniform vec3 up;
+uniform vec3 light_a;    // +x, -x, +y
+uniform vec3 light_b;    // -y, +z, -z
+uniform vec4 fog;        // colour, amount
+uniform float lead;
+uniform vec3 eye;
+uniform vec4 basis;
+uniform vec4 view;
+uniform vec2 clip;
+flat out vec3 colour;
+void main() {
+    int s = int(side + 0.5);
+    float light = s < 3 ? light_a[s] : light_b[s - 3];
+    colour = mix(min(rgb * light, vec3(1.0)), fog.rgb, fog.a);
+    vec3 p = at + ahead * corner.x + left * corner.y + up * corner.z;
+    vec2 rel = p.xy - eye.xy;
+    float z = dot(rel, basis.xy);
+    float near = max(z - lead, clip.x);
+    float a = (clip.y + clip.x) / (clip.y - clip.x);
+    float b = -2.0 * clip.y * clip.x / (clip.y - clip.x);
+    gl_Position = vec4(dot(rel, basis.zw) * view.x * 2.0 / view.z,
+        z * (1.0 - 2.0 * view.y / view.w) - 2.0 * (eye.z - p.z) * view.x / view.w,
+        (a + b / near) * z, z);
+}";
+
+    const FIGURE_FRAGMENT: &str = "#version 330
+flat in vec3 colour;
+out vec4 result;
+void main() { result = vec4(colour, 1.0); }";
 
     const FLAT_VERTEX: &str = "#version 330
 layout(location=0) in vec3 pos;      // screen pixels and distance
@@ -284,6 +325,9 @@ void main() {
         name: String,
         terrain: Program,
         flat: Program,
+        figure: u32,
+        /// Figures already on the card. Keeping each `Arc` keeps its address.
+        figures: HashMap<*const Model, (Program, i32, Arc<Model>)>,
         ground: u32,
         beyond: u32,
         pack: u32,
@@ -328,6 +372,7 @@ void main() {
                 pfd.iPixelType = PFD_TYPE_RGBA;
                 pfd.cColorBits = 32;
                 pfd.cDepthBits = 24;
+                pfd.cStencilBits = 8;
                 let format = ChoosePixelFormat(dc, &pfd);
                 if format == 0 || SetPixelFormat(dc, format, &pfd) == 0 {
                     ReleaseDC(hwnd, dc);
@@ -377,6 +422,7 @@ void main() {
             };
             let terrain = program(&gl, TERRAIN_VERTEX, &field(TERRAIN_FRAGMENT), &[3, 3, 2])?;
             let flat = program(&gl, FLAT_VERTEX, FLAT_FRAGMENT, &[3, 2, 4, 1])?;
+            let figure = link(&gl, FIGURE_VERTEX, FIGURE_FRAGMENT)?;
             let mut t = [0u32; 6];
             glGenTextures(6, t.as_mut_ptr());
             for id in t {
@@ -402,6 +448,8 @@ void main() {
                 name,
                 terrain,
                 flat,
+                figure,
+                figures: HashMap::new(),
                 ground,
                 beyond,
                 pack,
@@ -436,13 +484,13 @@ void main() {
                     self.load_terrain(hf);
                 }
                 upload(self.arcade, arcade, W, H);
-                let sprites = self.load_sprites(plan);
+                let [behind, before] = self.load_sprites(plan);
 
                 glViewport(0, 0, plan.width as i32, plan.height as i32);
                 glDisable(GL_BLEND);
                 glDisable(GL_DEPTH_TEST);
                 glDepthMask(1);
-                glClear(GL_DEPTH_BUFFER_BIT);
+                glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
                 let (top, bottom) = plan.backdrop.colours();
                 let mut sky = Shapes::default();
                 let full = [0.0, 0.0, size[0], size[1]];
@@ -478,7 +526,22 @@ void main() {
                 // Sprites are in order from far to near, so they only need
                 // testing against the terrain.
                 glDepthMask(0);
-                self.draw_shapes(&sprites, self.atlas, size, clip);
+                self.draw_shapes(&behind, self.atlas, size, clip);
+                if !plan.figures.is_empty() {
+                    // Mark what stands in front of the figure, so its lead
+                    // over the terrain never puts it over those sprites.
+                    glEnable(GL_STENCIL_TEST);
+                    glStencilFunc(GL_ALWAYS, 1, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+                    self.draw_shapes(&before, self.atlas, size, clip);
+                    glStencilFunc(GL_EQUAL, 0, 0xFF);
+                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+                    glDepthMask(1);
+                    for figure in &plan.figures {
+                        self.draw_figure(figure, plan, clip);
+                    }
+                    glDisable(GL_STENCIL_TEST);
+                }
                 glDisable(GL_DEPTH_TEST);
                 glEnable(GL_BLEND);
                 self.draw_shapes(&overlay_shapes(&plan.overlays), self.arcade, size, ANY_DEPTH);
@@ -528,6 +591,49 @@ void main() {
             unsafe { SwapBuffers(self.dc) };
         }
 
+        unsafe fn draw_figure(&mut self, figure: &Figure, plan: &Plan, clip: [f32; 2]) {
+            let key = Arc::as_ptr(&figure.model);
+            if !self.figures.contains_key(&key) {
+                let mut data = Vec::new();
+                for face in &figure.model.faces {
+                    let c = rgba(face.rgb, 1.0);
+                    for i in [0, 1, 2, 0, 2, 3] {
+                        data.extend_from_slice(&face.corners[i]);
+                        data.extend_from_slice(&[f32::from(face.dir), c[0], c[1], c[2]]);
+                    }
+                }
+                let shape = buffers(&self.gl, self.figure, &[3, 1, 3]);
+                self.fill_buffer(&shape, &data);
+                self.figures.insert(key, (shape, (data.len() / 7) as i32, figure.model.clone()));
+            }
+            let (shape, corners, _) = &self.figures[&key];
+            let gl = &self.gl;
+            (gl.glUseProgram)(self.figure);
+            let at = |name: &CStr| (gl.glGetUniformLocation)(self.figure, name.as_ptr());
+            let l = figure.light;
+            for (name, v) in [
+                (c"at", figure.at),
+                (c"ahead", figure.axes[0]),
+                (c"left", figure.axes[1]),
+                (c"up", figure.axes[2]),
+                (c"light_a", [l[0], l[1], l[2]]),
+                (c"light_b", [l[3], l[4], l[5]]),
+                (c"eye", [plan.cam.x, plan.cam.y, plan.cam.z]),
+            ] {
+                (gl.glUniform3f)(at(name), v[0], v[1], v[2]);
+            }
+            let (f, r) = plan.cam.basis();
+            let (w, h) = (plan.width as f32, plan.height as f32);
+            (gl.glUniform4f)(at(c"basis"), f.0, f.1, r.0, r.1);
+            (gl.glUniform4f)(at(c"view"), plan.cam.focal(plan.width), plan.cam.horizon, w, h);
+            (gl.glUniform2f)(at(c"clip"), clip[0], clip[1]);
+            (gl.glUniform1f)(at(c"lead"), figure.lead);
+            let fog = rgba(plan.fog, figure.fog);
+            (gl.glUniform4f)(at(c"fog"), fog[0], fog[1], fog[2], fog[3]);
+            (gl.glBindVertexArray)(shape.vao);
+            glDrawArrays(GL_TRIANGLES, 0, *corners);
+        }
+
         unsafe fn load_terrain(&mut self, hf: &Heightfield) {
             self.texels.clear();
             let cells = hf.color.iter().zip(&hf.kind);
@@ -551,9 +657,11 @@ void main() {
         }
 
         /// Packs this frame's sprite pictures into one texture and lays the
-        /// hose and sprites out from far to near.
-        unsafe fn load_sprites(&mut self, plan: &Plan) -> Shapes {
-            let mut shapes = Shapes::default();
+        /// hose and sprites out from far to near: those behind the figure (or
+        /// all, without one), then those in front.
+        unsafe fn load_sprites(&mut self, plan: &Plan) -> [Shapes; 2] {
+            let figure = plan.figures.first().map_or(0.0, |f| f.distance);
+            let [mut shapes, mut before] = [Shapes::default(), Shapes::default()];
             for d in &plan.hose {
                 let r = [d.x - d.half, d.y - d.half, d.x + d.half, d.y + d.half];
                 shapes.fill(r, d.distance, rgba(d.rgb, 1.0));
@@ -588,13 +696,14 @@ void main() {
                 }
                 let uv = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
                 let haze = rgba(plan.fog, b.fog.min(1.0));
-                shapes.rect([b.left, b.top, b.right, b.bottom], b.near.max(0.5), uv, haze, haze, SPRITE);
+                let list = if b.distance < figure { &mut before } else { &mut shapes };
+                list.rect([b.left, b.top, b.right, b.bottom], b.near.max(0.5), uv, haze, haze, SPRITE);
                 x += w;
             }
             if !self.texels.is_empty() {
                 upload(self.atlas, &self.texels, ATLAS_W, self.texels.len() / ATLAS_W);
             }
-            shapes
+            [shapes, before]
         }
 
         unsafe fn fill_buffer(&self, p: &Program, data: &[f32]) {
@@ -652,6 +761,10 @@ void main() {
     /// Compiles a program and describes its corners: `sizes` lists how many
     /// floats each input takes.
     unsafe fn program(gl: &Gl, vertex: &str, fragment: &str, sizes: &[i32]) -> Result<Program, String> {
+        Ok(buffers(gl, link(gl, vertex, fragment)?, sizes))
+    }
+
+    unsafe fn link(gl: &Gl, vertex: &str, fragment: &str) -> Result<u32, String> {
         let mut ok = 0;
         let mut log = [0u8; 1024];
         let mut len = 0;
@@ -675,6 +788,10 @@ void main() {
             (gl.glGetProgramInfoLog)(id, 1024, &mut len, log.as_mut_ptr().cast());
             return Err(format!("shader link: {}", message(&log, len)));
         }
+        Ok(id)
+    }
+
+    unsafe fn buffers(gl: &Gl, id: u32, sizes: &[i32]) -> Program {
         let (mut vao, mut vbo) = (0, 0);
         (gl.glGenVertexArrays)(1, &mut vao);
         (gl.glGenBuffers)(1, &mut vbo);
@@ -687,6 +804,6 @@ void main() {
             (gl.glEnableVertexAttribArray)(i as u32);
             offset += *n as usize * 4;
         }
-        Ok(Program { id, vao, vbo })
+        Program { id, vao, vbo }
     }
 }

@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 
+use crate::figures::{self, Figure, Figures};
 use crate::hardware::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
 use crate::scene::{
     Cell, PlayerView, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
@@ -122,7 +123,7 @@ impl Zoom {
 
 // ---------------------------------------------------------------- colours
 
-fn scale_rgb(c: u32, f: f32) -> u32 {
+pub(crate) fn scale_rgb(c: u32, f: f32) -> u32 {
     let f = f.max(0.0);
     let r = (((c >> 16) & 0xFF) as f32 * f).min(255.0) as u32;
     let g = (((c >> 8) & 0xFF) as f32 * f).min(255.0) as u32;
@@ -130,7 +131,7 @@ fn scale_rgb(c: u32, f: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
     let ch = |s: u32| -> u32 {
         let x = ((a >> s) & 0xFF) as f32;
@@ -717,7 +718,7 @@ pub struct Billboard<'a> {
 }
 
 /// How much haze covers something `z` away, from 0 to 1.
-fn fog_amount(cam: &Camera, z: f32) -> f32 {
+pub(crate) fn fog_amount(cam: &Camera, z: f32) -> f32 {
     ((z - cam.fog_start) / (cam.far - cam.fog_start))
         .max(0.0)
         .powf(1.4)
@@ -1269,6 +1270,11 @@ pub struct ModeRenderer {
     /// The overview's terrain only changes on game ticks and while orbiting,
     /// so frames in between reuse it and redraw just the characters.
     terrain_cache: Option<TerrainCache>,
+    /// Draw Dig Dug as a solid voxel figure (V), or as his flat picture.
+    pub voxel_figures: bool,
+    figures: Figures,
+    /// The way the figure faces, turning smoothly.
+    figure_yaw: f32,
     /// The scene update and mode the terrain was last built for.
     built: Option<(u64, ViewMode)>,
 }
@@ -1282,6 +1288,8 @@ pub struct Plan<'a> {
     pub fog: u32,
     pub hose: Vec<HoseDot>,
     pub sprites: Vec<Billboard<'a>>,
+    /// Solid voxel figures, so far Dig Dug.
+    pub figures: Vec<Figure>,
     pub overlays: Vec<Overlay>,
     /// The terrain was rebuilt since the last frame.
     pub terrain_changed: bool,
@@ -1314,6 +1322,9 @@ impl ModeRenderer {
             frame_dt: 1.0 / 60.0,
             eased_player: None,
             terrain_cache: None,
+            voxel_figures: true,
+            figures: Figures::default(),
+            figure_yaw: 0.0,
             built: None,
         }
     }
@@ -1556,10 +1567,23 @@ impl ModeRenderer {
                 upright_player: chase,
             };
         }
+        let mut solid = Vec::new();
+        if let (false, true, Some(pl)) = (first_person, self.voxel_figures, scene.player) {
+            let turn = rate_for_frame(0.3, self.frame_dt);
+            self.figure_yaw = approach_angle(self.figure_yaw, yaw_for_facing(pl.facing), turn);
+            let at = scene.sprites.iter().position(|s| s.slot == PLAYER_SPRITE);
+            solid.extend(at.and_then(|i| {
+                let sprite = &scene.sprites[i];
+                let (x, y) = self.eased_player.map_or(sprite.center(), |p| (p.cx, p.cy));
+                figures::place(&mut self.figures, &self.hf, &cam, sprite, (x, y), self.figure_yaw)
+            }));
+        }
+        let figure = !solid.is_empty();
         // In first person the pump line replaces the arcade's flat hose.
         // Everything else ahead, above all Fygar's fire, must stay visible.
         let skip = |slot: usize| match mode {
             ViewMode::FirstPerson => slot == PLAYER_SPRITE || HOSE_SLOTS.contains(&slot),
+            _ if figure && slot == PLAYER_SPRITE => true,
             ViewMode::ThirdPerson => ROCK_SLOTS.contains(&slot) || HOSE_SLOTS.contains(&slot),
             _ => ROCK_SLOTS.contains(&slot),
         };
@@ -1579,6 +1603,7 @@ impl ModeRenderer {
             backdrop,
             fog,
             sprites,
+            figures: solid,
             overlays,
             terrain_changed,
         }
@@ -1659,6 +1684,7 @@ impl ModeRenderer {
             }
         }
         draw_hose(&plan.hose, out, &self.depth, w, h);
+        figures::draw(&plan.figures, &plan.cam, out, &mut self.depth, w, h, plan.fog);
         draw_billboards(&plan.sprites, out, &mut self.depth, w, h, plan.fog);
         paint_overlays(&plan.overlays, out, w, h, arcade);
         (w, h)
