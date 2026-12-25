@@ -1,6 +1,12 @@
 Dig Dug with 3D views, now on Windows and iPhone.
 
+An unofficial fan project, not affiliated with or endorsed by Bandai Namco.
+
 **You need your own ROMs.** Nothing here includes them: use your MAME `digdug.zip` (Rev 2).
+
+## New in v0.4.2
+
+- The Dig Dug Voxel logo on the Windows screen that asks for `digdug.zip`
 
 ## New in v0.4.1
 
