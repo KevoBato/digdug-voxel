@@ -10,6 +10,20 @@ The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/dec
   <img src="docs/screenshot_inspector.png" alt="Dig Dug Live Hardware & Memory Inspector" width="540" />
 </p>
 
+This version adds widescreen, voxel, first-person and third-person views with solid voxel characters,
+controller support, an in-game menu and an iPhone app.
+
+<p align="center">
+  <img src="docs/screenshot_voxel.png" alt="Voxel view: Dig Dug tunnelling towards a Pooka" width="460" />
+  &nbsp;
+  <img src="docs/screenshot_first_person.png" alt="First-person view: a Fygar coming down the tunnel" width="460" />
+</p>
+<p align="center">
+  <img src="docs/screenshot_third_person.png" alt="Third-person view from behind Dig Dug" width="460" />
+  &nbsp;
+  <img src="docs/screenshot_rom_screen.png" alt="The Windows screen that asks for digdug.zip" width="345" />
+</p>
+
 ---
 
 ## Controls
