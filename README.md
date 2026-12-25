@@ -1,6 +1,8 @@
 <h1 align="center">
-  <img src="docs/logo.png" alt="Dig Dug Voxel" width="640" />
+  <img src="docs/logo.png" alt="Dig Dug Voxel, with voxel models of Dig Dug, a Pooka and Fygar" width="640" />
 </h1>
+
+<p align="center"><em>An unofficial fan project, not affiliated with or endorsed by Bandai Namco.</em></p>
 
 A native Rust translation of Namco's **Dig Dug** (1982, Rev 2), paired with an implementation of its triple-Z80 arcade hardware interfaces.
 
