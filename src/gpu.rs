@@ -134,6 +134,10 @@ mod card {
     const STREAM_DRAW: u32 = 0x88E0;
     const FRAGMENT_SHADER: u32 = 0x8B30;
     const VERTEX_SHADER: u32 = 0x8B31;
+    const FRAMEBUFFER: u32 = 0x8D40;
+    const DRAW_FRAMEBUFFER: u32 = 0x8CA9;
+    const RENDERBUFFER: u32 = 0x8D41;
+    const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
     const COMPILE_STATUS: u32 = 0x8B81;
     const LINK_STATUS: u32 = 0x8B82;
 
@@ -178,13 +182,20 @@ mod card {
         glActiveTexture: fn(u32);
         glAttachShader: fn(u32, u32);
         glBindBuffer: fn(u32, u32);
+        glBindFramebuffer: fn(u32, u32);
+        glBindRenderbuffer: fn(u32, u32);
         glBindVertexArray: fn(u32);
+        glBlitFramebuffer: fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32);
         glBufferData: fn(u32, isize, *const c_void, u32);
+        glCheckFramebufferStatus: fn(u32) -> u32;
         glCompileShader: fn(u32);
         glCreateProgram: fn() -> u32;
         glCreateShader: fn(u32) -> u32;
         glEnableVertexAttribArray: fn(u32);
+        glFramebufferRenderbuffer: fn(u32, u32, u32, u32);
         glGenBuffers: fn(i32, *mut u32);
+        glGenFramebuffers: fn(i32, *mut u32);
+        glGenRenderbuffers: fn(i32, *mut u32);
         glGenVertexArrays: fn(i32, *mut u32);
         glGetProgramInfoLog: fn(u32, i32, *mut i32, *mut c_char);
         glGetProgramiv: fn(u32, u32, *mut i32);
@@ -192,6 +203,7 @@ mod card {
         glGetShaderiv: fn(u32, u32, *mut i32);
         glGetUniformLocation: fn(u32, *const c_char) -> i32;
         glLinkProgram: fn(u32);
+        glRenderbufferStorage: fn(u32, u32, i32, i32);
         glShaderSource: fn(u32, i32, *const *const c_char, *const i32);
         glUniform1i: fn(i32, i32);
         glUniform1f: fn(i32, f32);
@@ -497,6 +509,50 @@ void main() {
         vbo: u32,
     }
 
+    /// Frames are drawn here and only then copied to the window in one go, so
+    /// that nothing outside the game (a screenshot, the desktop) can catch a
+    /// frame without what is drawn last: the score, map and frame rate.
+    struct Canvas {
+        frame: u32,
+        /// Its colours and distances.
+        parts: [u32; 2],
+        size: (i32, i32),
+    }
+
+    impl Canvas {
+        unsafe fn new(gl: &Gl) -> Self {
+            let (mut frame, mut parts) = (0, [0; 2]);
+            (gl.glGenFramebuffers)(1, &mut frame);
+            (gl.glGenRenderbuffers)(2, parts.as_mut_ptr());
+            Self { frame, parts, size: (0, 0) }
+        }
+
+        /// Makes the next drawing land here. False if the card can't.
+        unsafe fn aim(&mut self, gl: &Gl, size: (i32, i32)) -> bool {
+            (gl.glBindFramebuffer)(FRAMEBUFFER, self.frame);
+            if self.size == size {
+                return true;
+            }
+            self.size = size;
+            // Plain 8-bit colour with 24-bit distance.
+            for (part, (kind, place)) in self.parts.iter().zip([(0x8058, 0x8CE0), (0x81A6, 0x8D00)]) {
+                (gl.glBindRenderbuffer)(RENDERBUFFER, *part);
+                (gl.glRenderbufferStorage)(RENDERBUFFER, kind, size.0, size.1);
+                (gl.glFramebufferRenderbuffer)(FRAMEBUFFER, place, RENDERBUFFER, *part);
+            }
+            (gl.glCheckFramebufferStatus)(FRAMEBUFFER) == FRAMEBUFFER_COMPLETE
+        }
+
+        /// Copies the finished frame to the window.
+        #[cfg_attr(target_os = "ios", allow(dead_code))]
+        unsafe fn show(&self, gl: &Gl) {
+            let (w, h) = self.size;
+            (gl.glBindFramebuffer)(DRAW_FRAMEBUFFER, 0);
+            (gl.glBlitFramebuffer)(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            (gl.glBindFramebuffer)(FRAMEBUFFER, 0);
+        }
+    }
+
     /// A figure's faces, those looking the same way together.
     struct Shape {
         buffers: Program,
@@ -568,7 +624,13 @@ void main() {
         /// Heights the mesh was built from, and its number of corners.
         heights: (Vec<f32>, Vec<f32>),
         corners: i32,
-        pack_at: *const Vec<u32>,
+        /// The plain dirt may have changed since it was last drawn.
+        plain_stale: bool,
+        /// The pack picture on the card. Keeping it keeps its address, so a
+        /// new one can't be taken for it.
+        pack_kept: Option<Arc<Vec<u32>>>,
+        /// Where frames are drawn before they are shown.
+        canvas: Option<Canvas>,
         picture_size: (usize, usize),
         texels: Vec<u32>,
     }
@@ -682,6 +744,8 @@ void main() {
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glDepthFunc(GL_LESS);
             let [ground, beyond, pack, arcade, picture, atlas] = t;
+            // On iOS the app has its own, shown only when it is finished.
+            let canvas = (!cfg!(target_os = "ios")).then(|| Canvas::new(&gl));
             Ok(Self {
                 gl,
                 surface,
@@ -701,7 +765,9 @@ void main() {
                 atlas,
                 heights: (Vec::new(), Vec::new()),
                 corners: 0,
-                pack_at: std::ptr::null(),
+                plain_stale: true,
+                pack_kept: None,
+                canvas,
                 picture_size: (1, 1),
                 texels: Vec::new(),
             })
@@ -710,6 +776,17 @@ void main() {
         /// The graphics card's name.
         pub fn name(&self) -> &str {
             &self.name
+        }
+
+        /// Starts a frame of this size.
+        unsafe fn start(&mut self, (w, h): (usize, usize)) {
+            if let Some(canvas) = self.canvas.as_mut() {
+                if !canvas.aim(&self.gl, (w as i32, h as i32)) {
+                    // Straight to the window, then.
+                    (self.gl.glBindFramebuffer)(FRAMEBUFFER, 0);
+                    self.canvas = None;
+                }
+            }
         }
 
         /// Draws one 3D frame. Call `present` to show it.
@@ -723,13 +800,15 @@ void main() {
             // SAFETY: the context is current on this thread, buffers outlive
             // each call, and texture sizes are checked in `upload`.
             unsafe {
+                self.start((plan.width, plan.height));
                 let detail = hf.detail.as_deref().filter(|_| self.prepare_fine());
                 if let Some(detail) = detail {
                     self.load_fine(hf, detail);
-                    // The plain shape goes stale; make it again if wanted.
-                    self.corners = 0;
-                } else if plan.terrain_changed || self.corners == 0 {
+                    // The plain dirt isn't kept up meanwhile.
+                    self.plain_stale = true;
+                } else if plan.terrain_changed || self.plain_stale {
                     self.load_terrain(hf);
+                    self.plain_stale = false;
                 }
                 upload(self.arcade, arcade, W, H);
                 let [hose, sprites] = self.load_sprites(plan);
@@ -815,6 +894,7 @@ void main() {
             shape.picture([x, y, x + sw, y + sh], [0.0, 0.0, w as f32, h as f32], PICTURE);
             // SAFETY: as in `draw_3d`.
             unsafe {
+                self.start((ww, wh));
                 glViewport(0, 0, ww as i32, wh as i32);
                 glDisable(GL_BLEND);
                 glDisable(GL_DEPTH_TEST);
@@ -846,8 +926,13 @@ void main() {
         /// Shows what was drawn.
         #[cfg(windows)]
         pub fn present(&mut self) {
-            // SAFETY: `dc` belongs to the open window.
-            unsafe { SwapBuffers(self.surface.dc) };
+            // SAFETY: `dc` belongs to the open window, whose context is current.
+            unsafe {
+                if let Some(canvas) = &self.canvas {
+                    canvas.show(&self.gl);
+                }
+                SwapBuffers(self.surface.dc)
+            };
         }
 
         /// Compiles what the detailed dirt needs, once. False where the card
@@ -1175,10 +1260,9 @@ void main() {
             upload(self.ground, &self.texels, W, FIELD_ROWS);
             upload(self.beyond, &hf.outside, W, FIELD_ROWS);
             if let Some((bg, k)) = &hf.hd_bg {
-                let at = std::sync::Arc::as_ptr(bg);
-                if at != self.pack_at {
+                if !self.pack_kept.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, bg)) {
                     upload(self.pack, bg, W * k, H * k);
-                    self.pack_at = at;
+                    self.pack_kept = Some(bg.clone());
                 }
             }
             if self.heights.0 != hf.height || self.heights.1 != hf.outside_height {

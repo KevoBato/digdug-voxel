@@ -292,7 +292,9 @@ pub struct Detail {
     pub roots: Arc<Model>,
     /// The cells this was made from.
     from: (Vec<f32>, Vec<u32>, Vec<Surface>),
-    earth: (Vec<u32>, usize, f32),
+    /// The earth beyond, the pack picture and the dirt's height it was made
+    /// from. Keeping the picture keeps another from getting its address.
+    earth: (Vec<u32>, Option<Arc<Vec<u32>>>, f32),
     /// How closed in each cell is, and how much its light is blocked.
     closed: Vec<f32>,
     blocked: Vec<f32>,
@@ -330,8 +332,13 @@ struct Baked {
 impl Detail {
     /// Brings the detail up to date with the terrain.
     pub fn update(&mut self, hf: &Heightfield) {
-        let pack = hf.hd_bg.as_ref().map_or(0, |(bg, _)| Arc::as_ptr(bg) as usize);
-        let new_earth = self.earth.0 != hf.outside || self.earth.1 != pack || self.earth.2 != hf.dirt;
+        let pack = hf.hd_bg.as_ref().map(|(bg, _)| bg.clone());
+        let same_pack = match (&self.earth.1, &pack) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let new_earth = self.earth.0 != hf.outside || !same_pack || self.earth.2 != hf.dirt;
         let mut stale = vec![new_earth; BLOCKS_X * BLOCKS_Y];
         if new_earth {
             self.earth = (hf.outside.clone(), pack, hf.dirt);

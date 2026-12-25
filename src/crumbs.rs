@@ -51,14 +51,21 @@ impl Crumbs {
     pub fn notice(&mut self, scene: &Scene, hf: &Heightfield) {
         let field = &scene.ground[FIELD_TOP * W..(FIELD_TOP + FIELD_ROWS) * W];
         let dug: Vec<usize> = if self.dirt.len() == field.len() {
-            (0..field.len()).filter(|&i| self.dirt[i] && field[i] == Cell::Tunnel).collect()
+            // Only near him: more may have been dug while another view was shown.
+            let near = |i: usize| {
+                scene.player.is_none_or(|p| {
+                    let (x, y) = ((i % W) as f32 - p.cx, (i / W + FIELD_TOP) as f32 - p.cy);
+                    x.abs().max(y.abs()) < 24.0
+                })
+            };
+            (0..field.len()).filter(|&i| self.dirt[i] && field[i] == Cell::Tunnel && near(i)).collect()
         } else {
             Vec::new()
         };
         self.dirt.clear();
         self.dirt.extend(field.iter().map(|c| *c == Cell::Dirt));
         // A whole new field isn't digging.
-        if dug.len() > 400 || !scene.bg_enabled {
+        if dug.len() > 200 || !scene.bg_enabled {
             self.list.clear();
         } else if !dug.is_empty() {
             for _ in 0..(dug.len() / 4).clamp(2, 9) {
@@ -169,6 +176,7 @@ mod tests {
             }
         }
         hf.build(&scene, true, 6.0);
+        scene.player.as_mut().unwrap().cy = 104.0;
         crumbs.notice(&scene, &hf);
         assert!(hf.kind[(100 - FIELD_TOP) * W + 113] == Surface::Tunnel && (2..=9).contains(&crumbs.len()));
         for _ in 0..60 {
