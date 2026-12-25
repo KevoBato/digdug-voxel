@@ -372,7 +372,6 @@ void main() {
                 pfd.iPixelType = PFD_TYPE_RGBA;
                 pfd.cColorBits = 32;
                 pfd.cDepthBits = 24;
-                pfd.cStencilBits = 8;
                 let format = ChoosePixelFormat(dc, &pfd);
                 if format == 0 || SetPixelFormat(dc, format, &pfd) == 0 {
                     ReleaseDC(hwnd, dc);
@@ -484,13 +483,13 @@ void main() {
                     self.load_terrain(hf);
                 }
                 upload(self.arcade, arcade, W, H);
-                let [behind, before] = self.load_sprites(plan);
+                let [hose, sprites] = self.load_sprites(plan);
 
                 glViewport(0, 0, plan.width as i32, plan.height as i32);
                 glDisable(GL_BLEND);
                 glDisable(GL_DEPTH_TEST);
                 glDepthMask(1);
-                glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                glClear(GL_DEPTH_BUFFER_BIT);
                 let (top, bottom) = plan.backdrop.colours();
                 let mut sky = Shapes::default();
                 let full = [0.0, 0.0, size[0], size[1]];
@@ -523,25 +522,17 @@ void main() {
                 (gl.glBindVertexArray)(self.terrain.vao);
                 glDrawArrays(GL_TRIANGLES, 0, self.corners);
 
-                // Sprites are in order from far to near, so they only need
-                // testing against the terrain.
+                // The hose lies under everyone; then the solid figures; then
+                // sprites, in order from far to near, so they only need
+                // testing against what is already there.
                 glDepthMask(0);
-                self.draw_shapes(&behind, self.atlas, size, clip);
-                if !plan.figures.is_empty() {
-                    // Mark what stands in front of the figure, so its lead
-                    // over the terrain never puts it over those sprites.
-                    glEnable(GL_STENCIL_TEST);
-                    glStencilFunc(GL_ALWAYS, 1, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
-                    self.draw_shapes(&before, self.atlas, size, clip);
-                    glStencilFunc(GL_EQUAL, 0, 0xFF);
-                    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
-                    glDepthMask(1);
-                    for figure in &plan.figures {
-                        self.draw_figure(figure, plan, clip);
-                    }
-                    glDisable(GL_STENCIL_TEST);
+                self.draw_shapes(&hose, self.atlas, size, clip);
+                glDepthMask(1);
+                for figure in &plan.figures {
+                    self.draw_figure(figure, plan, clip);
                 }
+                glDepthMask(0);
+                self.draw_shapes(&sprites, self.atlas, size, clip);
                 glDisable(GL_DEPTH_TEST);
                 glEnable(GL_BLEND);
                 self.draw_shapes(&overlay_shapes(&plan.overlays), self.arcade, size, ANY_DEPTH);
@@ -657,14 +648,12 @@ void main() {
         }
 
         /// Packs this frame's sprite pictures into one texture and lays the
-        /// hose and sprites out from far to near: those behind the figure (or
-        /// all, without one), then those in front.
+        /// hose and the sprites out from far to near.
         unsafe fn load_sprites(&mut self, plan: &Plan) -> [Shapes; 2] {
-            let figure = plan.figures.first().map_or(0.0, |f| f.distance);
-            let [mut shapes, mut before] = [Shapes::default(), Shapes::default()];
+            let [mut hose, mut shapes] = [Shapes::default(), Shapes::default()];
             for d in &plan.hose {
                 let r = [d.x - d.half, d.y - d.half, d.x + d.half, d.y + d.half];
-                shapes.fill(r, d.distance, rgba(d.rgb, 1.0));
+                hose.fill(r, d.distance, rgba(d.rgb, 1.0));
             }
             let mut order: Vec<_> = plan.sprites.iter().collect();
             order.sort_by(|a, b| b.distance.total_cmp(&a.distance));
@@ -696,14 +685,13 @@ void main() {
                 }
                 let uv = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
                 let haze = rgba(plan.fog, b.fog.min(1.0));
-                let list = if b.distance < figure { &mut before } else { &mut shapes };
-                list.rect([b.left, b.top, b.right, b.bottom], b.near.max(0.5), uv, haze, haze, SPRITE);
+                shapes.rect([b.left, b.top, b.right, b.bottom], b.near.max(0.5), uv, haze, haze, SPRITE);
                 x += w;
             }
             if !self.texels.is_empty() {
                 upload(self.atlas, &self.texels, ATLAS_W, self.texels.len() / ATLAS_W);
             }
-            [shapes, before]
+            [hose, shapes]
         }
 
         unsafe fn fill_buffer(&self, p: &Program, data: &[f32]) {

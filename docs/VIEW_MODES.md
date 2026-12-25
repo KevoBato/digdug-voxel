@@ -138,9 +138,11 @@ fed once per tick, so speed and timing never change. Drawing is separate:
 - The voxel overview reuses its terrain picture while the terrain hasn't
   changed (walking in dug tunnels), and redraws only the characters.
 
-## Voxel Dig Dug
+## Voxel characters
 
-In the voxel and third-person views Dig Dug is a solid figure, modelled by
-hand after his arcade pictures at one cube per pixel (`src/figures.rs`). He
-walks, digs, throws, pumps and turns to face the way he moves. V switches to
-his flat arcade picture and back. Other characters are still flat.
+In the 3D views Dig Dug, Pooka, Fygar and the rocks are solid figures,
+modelled by hand after their arcade pictures at one cube per pixel
+(`src/figures.rs`). They turn to face the way they move, and enemies swell,
+burst and flatten. The eyes that drift through the dirt always face you. V
+switches to the flat arcade pictures and back. Fire, prizes and scores are
+still flat.

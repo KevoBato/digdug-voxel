@@ -273,6 +273,7 @@ mod tests {
             y: 121,
             w: 16,
             h: 16,
+            flip_x: false,
             pixels: vec![1; 256],
         });
         hd.apply(&mut scene, &ram, 0, &roms);

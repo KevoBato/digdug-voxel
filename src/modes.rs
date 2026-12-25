@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use crate::figures::{self, Figure, Figures};
+use crate::figures::{self, Figure, Figures, Stand};
 use crate::hardware::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
 use crate::scene::{
     Cell, PlayerView, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
@@ -197,6 +197,8 @@ pub struct Heightfield {
     pub hd_bg: Option<(std::sync::Arc<Vec<u32>>, usize)>,
     /// Leave message letters off the ground (they are drawn on screen).
     pub hide_text: bool,
+    /// Leave rocks out of the ground because they are drawn as figures.
+    pub solid_rocks: bool,
 }
 
 /// Surface kinds that take their colour from the background picture.
@@ -225,6 +227,7 @@ impl Heightfield {
             kind: vec![Surface::Other; W * FIELD_ROWS],
             hd_bg: None,
             hide_text: false,
+            solid_rocks: false,
         }
     }
 
@@ -234,6 +237,9 @@ impl Heightfield {
         self.dirt = dirt;
         self.hd_bg = scene.hd.as_ref().map(|hd| (hd.bg.clone(), hd.k));
         let dirt_height = dirt;
+        // Rocks that stand there as figures leave the ground as it is.
+        let rocks = scene.sprites.iter().filter(|s| self.solid_rocks && figures::is_rock(s));
+        let solid_rocks: Vec<usize> = rocks.map(|s| s.slot).collect();
         for fy in 0..FIELD_ROWS {
             let sy = fy + FIELD_TOP;
             for x in 0..W {
@@ -263,7 +269,11 @@ impl Heightfield {
                     Cell::Blank => (0.0, 0x101014),
                 };
                 let owner = scene.sprite_owner[si] as usize;
-                if extrude_rocks && scene.sprite_layer[si] != 0 && ROCK_SLOTS.contains(&owner) {
+                if extrude_rocks
+                    && scene.sprite_layer[si] != 0
+                    && ROCK_SLOTS.contains(&owner)
+                    && !solid_rocks.contains(&owner)
+                {
                     h = if h >= dirt_height * 0.5 {
                         dirt_height + 2.0
                     } else {
@@ -697,6 +707,9 @@ pub struct BillboardStyle {
     /// Draw Dig Dug and inflated enemies over the dirt just in front of them.
     /// They would otherwise be cut off by the tunnel's near edge.
     pub over_dirt: bool,
+    /// Solid figures stand among the sprites, so both must count as equally
+    /// nearer than the terrain.
+    pub beside_figures: bool,
     /// Stand Dig Dug's sideways pictures up (views that turn with him).
     pub upright_player: bool,
 }
@@ -783,8 +796,8 @@ pub fn place_billboards<'a>(
             0.0
         };
         let sticks_out = image.slot == PLAYER_SPRITE || image.w > 16;
-        let near = if style.over_dirt && sticks_out && base == 0.0 {
-            zf - (hf.dirt * zf / cam.z.max(1.0) + 1.5).min(10.0)
+        let near = if style.beside_figures || (style.over_dirt && sticks_out && base == 0.0) {
+            zf - figures::lead(hf, cam, zf)
         } else {
             zf
         };
@@ -1238,6 +1251,18 @@ fn rate_for_frame(rate_per_tick: f32, dt: f32) -> f32 {
     1.0 - (1.0 - rate_per_tick).powf((dt * 60.0).max(0.0))
 }
 
+/// How a character stands, kept from frame to frame.
+struct Stance {
+    slot: usize,
+    at: (f32, f32),
+    yaw: f32,
+    /// The way it is turning to.
+    heading: f32,
+    base: f32,
+    /// Seconds since it last moved.
+    still: f32,
+}
+
 // ------------------------------------------------------------- view state
 
 /// Default largest 3D frame; bigger windows stretch it. `set_max_size`
@@ -1270,11 +1295,12 @@ pub struct ModeRenderer {
     /// The overview's terrain only changes on game ticks and while orbiting,
     /// so frames in between reuse it and redraw just the characters.
     terrain_cache: Option<TerrainCache>,
-    /// Draw Dig Dug as a solid voxel figure (V), or as his flat picture.
+    /// Draw characters and rocks as solid voxel figures (V), or as their
+    /// flat pictures.
     pub voxel_figures: bool,
     figures: Figures,
-    /// The way the figure faces, turning smoothly.
-    figure_yaw: f32,
+    /// How each character stands, by sprite slot.
+    stances: Vec<Stance>,
     /// The scene update and mode the terrain was last built for.
     built: Option<(u64, ViewMode)>,
 }
@@ -1288,7 +1314,7 @@ pub struct Plan<'a> {
     pub fog: u32,
     pub hose: Vec<HoseDot>,
     pub sprites: Vec<Billboard<'a>>,
-    /// Solid voxel figures, so far Dig Dug.
+    /// Solid voxel figures.
     pub figures: Vec<Figure>,
     pub overlays: Vec<Overlay>,
     /// The terrain was rebuilt since the last frame.
@@ -1324,7 +1350,7 @@ impl ModeRenderer {
             terrain_cache: None,
             voxel_figures: true,
             figures: Figures::default(),
-            figure_yaw: 0.0,
+            stances: Vec::new(),
             built: None,
         }
     }
@@ -1495,6 +1521,7 @@ impl ModeRenderer {
             // Rocks fall between ticks too, but in the voxel views they are
             // part of the terrain, so they move once per tick.
             let dirt = if first_person { DIRT_HEIGHT } else { VOXEL_DIRT_HEIGHT };
+            self.hf.solid_rocks = self.voxel_figures;
             self.hf.build(scene, !first_person, dirt);
             if let (true, Some(pl)) = (first_person, scene.player) {
                 let wy = pl.cy - FIELD_TOP as f32;
@@ -1526,6 +1553,7 @@ impl ModeRenderer {
                 scale: BILLBOARD_SCALE,
                 max_height: 13.0,
                 over_dirt: false,
+                beside_figures: false,
                 upright_player: false,
             };
         } else {
@@ -1564,26 +1592,20 @@ impl ModeRenderer {
                 scale: 1.0,
                 max_height: 22.0,
                 over_dirt: true,
+                beside_figures: self.voxel_figures,
                 upright_player: chase,
             };
         }
-        let mut solid = Vec::new();
-        if let (false, true, Some(pl)) = (first_person, self.voxel_figures, scene.player) {
-            let turn = rate_for_frame(0.3, self.frame_dt);
-            self.figure_yaw = approach_angle(self.figure_yaw, yaw_for_facing(pl.facing), turn);
-            let at = scene.sprites.iter().position(|s| s.slot == PLAYER_SPRITE);
-            solid.extend(at.and_then(|i| {
-                let sprite = &scene.sprites[i];
-                let (x, y) = self.eased_player.map_or(sprite.center(), |p| (p.cx, p.cy));
-                figures::place(&mut self.figures, &self.hf, &cam, sprite, (x, y), self.figure_yaw)
-            }));
-        }
-        let figure = !solid.is_empty();
+        let (solid, drawn) = if self.voxel_figures {
+            self.stand_figures(scene, prev, &cam, &style, &offsets)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         // In first person the pump line replaces the arcade's flat hose.
         // Everything else ahead, above all Fygar's fire, must stay visible.
         let skip = |slot: usize| match mode {
+            _ if drawn.contains(&slot) => true,
             ViewMode::FirstPerson => slot == PLAYER_SPRITE || HOSE_SLOTS.contains(&slot),
-            _ if figure && slot == PLAYER_SPRITE => true,
             ViewMode::ThirdPerson => ROCK_SLOTS.contains(&slot) || HOSE_SLOTS.contains(&slot),
             _ => ROCK_SLOTS.contains(&slot),
         };
@@ -1607,6 +1629,78 @@ impl ModeRenderer {
             overlays,
             terrain_changed,
         }
+    }
+
+    /// Stands every character with a figure in the scene, turned the way it
+    /// is going. Also returns their sprite slots.
+    fn stand_figures(
+        &mut self,
+        scene: &Scene,
+        prev: Option<&Motion>,
+        cam: &Camera,
+        style: &BillboardStyle,
+        offsets: &[(f32, f32)],
+    ) -> (Vec<Figure>, Vec<usize>) {
+        let first_person = self.mode == ViewMode::FirstPerson;
+        self.stances.retain(|t| scene.sprites.iter().any(|s| s.slot == t.slot));
+        let (mut solid, mut drawn) = (Vec::new(), Vec::new());
+        for (i, sprite) in scene.sprites.iter().enumerate() {
+            let player = sprite.slot == PLAYER_SPRITE;
+            if figures::Pose::of_sprite(sprite, 0.0, false).is_none() || (player && first_person) {
+                continue;
+            }
+            let now = sprite.center();
+            let (ox, oy) = offsets.get(i).copied().unwrap_or((0.0, 0.0));
+            let mut at = (now.0 + ox, now.1 + oy);
+            let ground = if self.hf.terrain_height(at.0, at.1 - FIELD_TOP as f32) >= self.hf.dirt * 0.5 {
+                self.hf.dirt
+            } else {
+                0.0
+            };
+            let side = if sprite.flip_x { yaw_for_facing(6) } else { yaw_for_facing(2) };
+            let known = self.stances.iter().position(|t| t.slot == sprite.slot);
+            let t = known.unwrap_or_else(|| {
+                self.stances.push(Stance { slot: sprite.slot, at: now, yaw: side, heading: side, base: ground, still: 1.0 });
+                self.stances.len() - 1
+            });
+            let t = &mut self.stances[t];
+            if (t.at.0 - now.0).abs() + (t.at.1 - now.1).abs() > MAX_EASE * 2.0 {
+                (t.yaw, t.heading, t.base, t.still) = (side, side, ground, 1.0);
+            }
+            t.at = now;
+            // Face the way it moves; standing still, the way its picture does.
+            t.still += self.frame_dt;
+            let was = prev.and_then(|m| m.sprites.iter().find(|p| p.0 == sprite.slot));
+            if let Some(&(_, x, y)) = was {
+                let (dx, dy) = (now.0 - x, now.1 - y);
+                // Pictures differ in size by a pixel or so, which shifts
+                // their middle; only a move along one axis is a step.
+                if (dx == 0.0) != (dy == 0.0) && dx.abs() + dy.abs() >= 1.0 && dx.abs() + dy.abs() <= MAX_EASE {
+                    (t.heading, t.still) = (dx.atan2(-dy), 0.0);
+                }
+            }
+            if t.still > 0.3 {
+                t.heading = side;
+            }
+            if let (true, Some(pl)) = (player, scene.player) {
+                t.heading = yaw_for_facing(pl.facing);
+                at = self.eased_player.map_or(at, |p| (p.cx, p.cy));
+            }
+            t.yaw = approach_angle(t.yaw, t.heading, rate_for_frame(0.3, self.frame_dt));
+            // Dig Dug always stands in dug space.
+            let ground = if player { 0.0 } else { ground };
+            t.base += (ground - t.base) * rate_for_frame(0.25, self.frame_dt);
+            let stand = Stand {
+                at,
+                yaw: t.yaw,
+                base: t.base,
+                scale: style.scale.min(style.max_height / sprite.h.max(1) as f32),
+                over_dirt: style.over_dirt,
+            };
+            drawn.push(sprite.slot);
+            solid.extend(figures::place(&mut self.figures, &self.hf, cam, sprite, stand));
+        }
+        (solid, drawn)
     }
 
     /// The next 3D frame for the graphics card: the terrain and what to draw
@@ -1835,6 +1929,7 @@ mod tests {
             y: 104,
             w: 16,
             h: 16,
+            flip_x: false,
             pixels: vec![0xFF00_FF00; 256],
         };
         let arcade = vec![0u32; W * H];

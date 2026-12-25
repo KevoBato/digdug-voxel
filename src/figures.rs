@@ -1,28 +1,32 @@
-//! Dig Dug as a solid voxel figure for the 3D views.
+//! Dig Dug, Pooka, Fygar and the rocks as solid voxel figures.
 //!
-//! The figure is modelled by hand after the arcade art, one cube per arcade
-//! pixel: seen from the side it has the same outline and colours as the
-//! game's own picture. Helmet, face, suit, arms, legs and tools are separate
-//! solid parts, so he can walk, dig, throw, pump and turn.
+//! The figures are modelled by hand after the arcade art, one cube per
+//! arcade pixel, with the game's own colours. Dig Dug's helmet, face, suit,
+//! arms, legs and tools are separate solid parts, so he can walk, dig,
+//! throw, pump and turn; the enemies swell, burst and flatten.
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use crate::modes::{fog_amount, mix_rgb, scale_rgb, Camera, Heightfield};
-use crate::scene::{SpriteImage, FIELD_ROWS, FIELD_TOP};
+use crate::scene::{SpriteImage, ENEMY_SLOTS, FIELD_ROWS, FIELD_TOP, PLAYER_SPRITE, ROCK_SLOTS};
 
 const WHITE: u32 = 0xDEDEDE;
 const BLUE: u32 = 0x0068DE;
 const BLACK: u32 = 0x050505;
 const RED: u32 = 0xFF0000;
+const YELLOW: u32 = 0xDEDE00;
+const GREEN: u32 = 0x00B800;
+/// The rock's shades: crevices, face, lit edges.
+const ROCK: [u32; 3] = [0x472100, 0x974700, 0xB89747];
 
 /// Grid size: `x` forward, `y` to his left, `z` up.
-const NX: i32 = 26;
-const NY: i32 = 19;
-const NZ: i32 = 20;
+const NX: i32 = 36;
+const NY: i32 = 36;
+const NZ: i32 = 32;
 /// Grid cell of the spot on the ground he turns around.
-const OX: i32 = 9;
-const OY: i32 = 9;
+const OX: i32 = 18;
+const OY: i32 = 18;
 const OZ: i32 = 1;
 
 /// Face directions: +x, -x, +y, -y, +z, -z.
@@ -31,7 +35,7 @@ const NORMALS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0
 /// Steps in a full walking cycle.
 const STEPS: u8 = 8;
 
-/// What he is doing, taken from the arcade picture code.
+/// What a figure is doing, taken from the arcade picture code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pose {
     Walk(u8),
@@ -43,10 +47,59 @@ pub enum Pose {
     /// Rolling over after being caught, three stages.
     Caught(u8),
     Burst,
+    /// Under a rock.
+    Crushed,
+    /// Walking with the left or right foot ahead.
+    Pooka(bool),
+    /// Mouth open or shut; the flag before breathing fire is `flash`.
+    Fygar { shut: bool, flash: bool },
+    /// Pumped up, sizes 0 (just hit) to 3 (bursting).
+    Swollen { fygar: bool, size: u8 },
+    Squashed { fygar: bool },
+    /// The eyes that drift through the dirt, by arcade picture.
+    Ghost(u8),
+    /// Whole (0), split (1) or rubble (2); `sunk` when set in the dirt.
+    Rock { stage: u8, sunk: bool },
+}
+
+/// True for the pictures of a rock, which the title screens' other pictures
+/// in the same sprite slots are not.
+pub fn is_rock(sprite: &SpriteImage) -> bool {
+    ROCK_SLOTS.contains(&sprite.slot) && matches!(sprite.code, 0x1E | 0x1F | 0x74 | 0x75)
 }
 
 impl Pose {
-    /// The pose for an arcade picture, `walked` pixels into his path. None
+    /// The pose of any character's sprite; `on_dirt` when it is over dirt.
+    pub fn of_sprite(sprite: &SpriteImage, walked: f32, on_dirt: bool) -> Option<Self> {
+        if sprite.slot == PLAYER_SPRITE {
+            return Self::of(sprite.code, walked);
+        }
+        if is_rock(sprite) {
+            let stage = match sprite.code {
+                0x74 => 1,
+                0x75 => 2,
+                _ => 0,
+            };
+            return Some(Self::Rock { stage, sunk: on_dirt });
+        }
+        if !ENEMY_SLOTS.contains(&sprite.slot) {
+            return None;
+        }
+        // Fygar's red parts blink white before he breathes fire.
+        let flash = !sprite.pixels.iter().any(|p| p & 0xFF_FFFF == RED);
+        Some(match sprite.code {
+            0x20 | 0x21 => Self::Pooka(sprite.code == 0x21),
+            0x24 | 0x25 => Self::Fygar { shut: sprite.code == 0x25, flash },
+            0x22 | 0x26 => Self::Squashed { fygar: sprite.code == 0x26 },
+            0x23 | 0x27 => Self::Swollen { fygar: sprite.code == 0x27, size: 0 },
+            0x80..=0x82 => Self::Swollen { fygar: false, size: sprite.code - 0x7F },
+            0x83..=0x85 => Self::Swollen { fygar: true, size: sprite.code - 0x82 },
+            0x28..=0x2B => Self::Ghost(sprite.code),
+            _ => return None,
+        })
+    }
+
+    /// Dig Dug's pose for an arcade picture, `walked` pixels into his path. None
     /// for pictures without a figure.
     pub fn of(code: u8, walked: f32) -> Option<Self> {
         // A full cycle, both legs, every 16 pixels.
@@ -60,6 +113,7 @@ impl Pose {
             0x14..=0x16 => Self::Caught(code - 0x14),
             0x18..=0x1A => Self::Caught(code - 0x18),
             0x17 | 0x1B => Self::Burst,
+            0x1C => Self::Crushed,
             0x4C | 0x4D => Self::Startled,
             _ => return None,
         })
@@ -121,6 +175,22 @@ impl Grid {
             for yy in y[0]..=y[1] {
                 for xx in x[0]..=x[1] {
                     self.set(xx, yy, zz, rgb);
+                }
+            }
+        }
+    }
+
+    /// A rounded ball, coloured cube by cube.
+    fn ball(&mut self, c: [f32; 3], r: [f32; 3], paint: impl Fn(i32, i32, i32) -> u32) {
+        let span = |k: usize| (c[k] - r[k]).floor() as i32..=(c[k] + r[k]).ceil() as i32;
+        for z in span(2) {
+            for y in span(1) {
+                for x in span(0) {
+                    let d = [x as f32, y as f32, z as f32];
+                    let far: f32 = (0..3).map(|k| ((d[k] - c[k]) / r[k]).abs().powf(2.3)).sum();
+                    if far <= 1.0 && z >= 0 {
+                        self.set(x, y, z, paint(x, y, z));
+                    }
                 }
             }
         }
@@ -263,8 +333,244 @@ fn legs(g: &mut Grid, step: u8) {
     }
 }
 
-fn build(pose: Pose) -> Model {
+/// Pooka: a red ball with yellow goggles, yellow feet and a white tail.
+fn pooka(g: &mut Grid, r: [f32; 3], step: i32) {
+    let middle = 1.5 + r[2];
+    // Goggles from the front, by distance from the nose and height.
+    let paint = |x: i32, y: i32, z: i32| {
+        // Pumped up, they ride higher and hardly grow.
+        let (size, up) = if r[0] > 7.0 { (1.2, 0.3 * r[2]) } else { (1.0, 0.8) };
+        let across = (y.abs() as f32 / size).round() as i32;
+        let row = ((z as f32 - middle - up) / size + 3.0).round() as i32;
+        if (x as f32) < 0.35 * r[0] || across > 6 {
+            return if matches!(row, 3 | 4) { YELLOW } else { RED };
+        }
+        match (row, across) {
+            (6, 0..=5) | (1, _) | (0, 1..=4) | (2, 0) => YELLOW,
+            (3 | 4, 2 | 3) => BLACK,
+            (2..=5, 0..=4) => WHITE,
+            (2..=5, _) => YELLOW,
+            _ => RED,
+        }
+    };
+    let back = -(r[0].round() as i32);
+    g.block([back - 1, back + 1], [0, 0], [4, 5], WHITE);
+    g.block([back - 1, back - 1], [0, 0], [6, 6], WHITE);
+    for side in [-1, 1] {
+        let y = if side > 0 { [1, 4] } else { [-4, -1] };
+        let x = step * side;
+        g.block([x - 1, x + 2], y, [0, 0], YELLOW);
+        g.block([x, x + 1], [side * 2, side * 3].map(|v| v.min(side * 2 + 1)), [1, 3], YELLOW);
+    }
+    g.ball([0.0, 0.0, middle], r, paint);
+}
+
+/// A white eye standing out from the side of Fygar's head.
+fn fygar_eye(g: &mut Grid, side: i32, [x, y, z]: [i32; 3], r: f32) {
+    let ball = [x as f32, (side * y) as f32, z as f32];
+    let front = x + r.floor() as i32;
+    g.ball(ball, [r, 1.8, r], |px, py, pz| {
+        let pupil = (z - 1..=z).contains(&pz) && (px == front || (py * side > y && (x - 1..=x).contains(&px)));
+        if pupil { BLACK } else { WHITE }
+    });
+}
+
+/// Fygar: a green dragon with a long toothy snout, eyes on the sides of his
+/// head, red wings and feet, and a tail.
+fn fygar(g: &mut Grid, shut: bool, accent: u32) {
+    // Skull, then upper and lower jaws reaching forward.
+    g.oval(12, -1, 4, 2.6, GREEN);
+    g.oval(11, -4, 6, 3.6, GREEN);
+    for z in 6..=10 {
+        g.oval(z, -4, 1, 3.6, GREEN);
+    }
+    let (top, bottom) = if shut { (10, 8) } else { (10, 6) };
+    g.oval(top, -4, 6, 3.6, GREEN);
+    for z in 6..=bottom {
+        g.oval(z, -4, if z == 6 && shut { 3 } else { 6 }, 3.4, GREEN);
+    }
+    // Teeth around the rim of the open or shut mouth.
+    let mut rim = Grid::new();
+    rim.oval(0, -4, 6, 3.4, WHITE);
+    for x in 2..=6 {
+        for y in -4..=4i32 {
+            let edge = rim.get(x, y, 0) != 0 && (rim.get(x + 1, y, 0) == 0 || rim.get(x, y + y.signum(), 0) == 0);
+            if edge && (x + y) % 2 == 0 {
+                g.set(x, y, 9, WHITE);
+                if !shut {
+                    g.set(x, y, 7, WHITE);
+                }
+            } else if shut && rim.get(x, y, 0) != 0 {
+                g.set(x, y, 9, BLACK);
+            }
+        }
+    }
+    for side in [-1, 1] {
+        g.set(6, side, top + 1, BLACK);
+        fygar_eye(g, side, [-3, 3, 9], 2.4);
+    }
+    // Body with a white belly, then wings, feet and tail.
+    let belly = |x: i32, y: i32, _| if x >= 2 && y.abs() <= 2 { WHITE } else { GREEN };
+    g.ball([0.0, 0.0, 3.5], [4.2, 3.9, 3.6], belly);
+    g.block([-7, -3], [-1, 1], [0, 1], GREEN);
+    g.block([-8, -7], [0, 0], [1, 2], GREEN);
+    for side in [-1, 1] {
+        let wing = if side > 0 { [4, 5] } else { [-5, -4] };
+        g.block([-5, -1], wing, [3, 4], accent);
+        g.block([-4, -1], wing, [5, 5], accent);
+        g.block([-4, -3], wing, [2, 2], accent);
+        let x = if shut { side } else { -side };
+        let y = if side > 0 { [1, 3] } else { [-3, -1] };
+        g.block([x, x + 3], y, [0, 0], accent);
+        g.block([x, x + 1], y, [1, 1], accent);
+    }
+}
+
+/// Fygar pumped up into a ball.
+fn round_fygar(g: &mut Grid, r: f32) {
+    let middle = r + 0.5;
+    let belly = |x: i32, y: i32, z: i32| {
+        let (dy, dz) = (y as f32, z as f32 - middle + 0.3 * r);
+        if x > 0 && (dy * dy + dz * dz).sqrt() < 0.58 * r { WHITE } else { GREEN }
+    };
+    g.ball([0.0, 0.0, middle], [r, r, r], belly);
+    // The snout, with its mouth a dark line between teeth.
+    let lip = (middle + 0.42 * r).round() as i32;
+    g.ball([0.85 * r, 0.0, lip as f32], [3.6, 3.6, 2.4], |_, y, z| match (z - lip, y % 2) {
+        (0, 0) => WHITE,
+        (0, _) => BLACK,
+        _ => GREEN,
+    });
+    let tail = -(r.round() as i32);
+    g.block([tail - 2, tail + 2], [-1, 1], [1, 2], GREEN);
+    for side in [-1, 1] {
+        let out = (0.62 * r).round() as i32;
+        fygar_eye(g, side, [(0.3 * r).round() as i32, out, (middle + 0.68 * r).round() as i32], 2.5);
+        let hand = side * (0.72 * r).round() as i32;
+        let z = middle.round() as i32;
+        g.block([out, out + 3], [hand.min(hand + side), hand.max(hand + side)], [z - 1, z], RED);
+        let y = if side > 0 { [2, 4] } else { [-4, -2] };
+        g.block([1, 5], y, [0, 1], RED);
+    }
+}
+
+/// Tears the back open: a dark hollow with white scraps flying out.
+fn burst(g: &mut Grid, r: f32) {
+    let c = [-1.1 * r, 0.0, r + 2.0];
+    let hole = 0.85 * r;
+    for z in 0..NZ - OZ {
+        for y in -OY..NY - OY {
+            for x in -OX..NX - OX {
+                let d = [x as f32 - c[0], y as f32 - c[1], z as f32 - c[2]];
+                let far = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+                // A ragged edge.
+                let far = far + if (x * 7 + y * 5 + z * 3) % 4 == 0 { 0.9 } else { 0.0 };
+                if far < hole {
+                    if let Some(i) = Grid::at(x, y, z) {
+                        g.0[i] = 0;
+                    }
+                } else if far < hole + 1.8 && g.get(x, y, z) != 0 {
+                    g.set(x, y, z, BLACK);
+                }
+            }
+        }
+    }
+    for i in 0..22 {
+        let up = 0.95 - 1.9 * (i as f32 + 0.5) / 22.0;
+        let (turn, flat) = (i as f32 * 2.4, (1.0 - up * up).sqrt());
+        let dir = [-(turn.cos() * flat).abs(), turn.sin() * flat, up];
+        let start = hole * if i % 2 == 0 { 0.75 } else { 0.95 };
+        for k in 0..3 {
+            let p = [0, 1, 2].map(|a| (c[a] + 3.0 * f32::from(a == 0) + dir[a] * (start + k as f32)).round() as i32);
+            if p[2] >= 0 {
+                g.set(p[0], p[1], p[2], WHITE);
+            }
+        }
+    }
+}
+
+/// A boulder of a few lumps, lit from its upper left like the arcade's.
+fn rock(g: &mut Grid, stage: u8, sunk: bool) {
+    // Each lump: middle and size, as depth, across, height.
+    let lumps: &[([f32; 3], [f32; 3])] = match stage {
+        0 => &[
+            ([0.0, 0.8, 6.0], [6.2, 5.2, 7.6]),
+            ([0.5, -4.0, 4.2], [5.4, 4.0, 5.6]),
+            ([-0.5, 5.0, 4.4], [5.0, 3.4, 5.4]),
+            ([4.0, 0.5, 2.6], [3.4, 5.4, 3.8]),
+            ([-4.0, -1.0, 3.0], [3.4, 5.2, 4.2]),
+        ],
+        1 => &[
+            ([0.0, -5.0, 4.4], [5.4, 3.0, 6.4]),
+            ([1.0, -2.6, 1.6], [4.6, 3.0, 2.6]),
+            ([0.0, 4.4, 5.4], [5.4, 3.6, 7.6]),
+            ([1.0, 2.0, 1.4], [4.6, 2.6, 2.4]),
+        ],
+        _ => &[
+            ([1.0, -5.5, 0.8], [2.4, 1.8, 2.0]),
+            ([-2.0, -1.0, 1.0], [2.6, 2.4, 2.6]),
+            ([2.6, 1.0, 0.8], [2.2, 1.8, 1.8]),
+            ([0.0, 5.5, 0.8], [2.6, 1.8, 2.2]),
+        ],
+    };
+    let down = if sunk && stage == 0 { 3.0 } else { 0.0 };
+    for (i, (c, r)) in lumps.iter().enumerate() {
+        g.ball([c[0], c[1], c[2] - down], *r, |x, y, z| {
+            let p = [x as f32, y as f32, z as f32 + down];
+            let lit: f32 = [0.35, -0.45, 0.8].iter().zip(0..3).map(|(l, k)| l * (p[k] - c[k]) / r[k]).sum();
+            // Dark where this lump meets another.
+            let crevice = lumps.iter().enumerate().any(|(j, (c, r))| {
+                let d: f32 = (0..3).map(|k| ((p[k] - c[k]) / r[k]).powi(2)).sum();
+                j != i && d < 1.35
+            });
+            let speck = (x * 13 + y * 7 + z * 5).rem_euclid(17);
+            ROCK[match () {
+                () if crevice || lit < -0.12 || speck == 0 => 0,
+                () if lit > 0.72 && speck < 12 => 2,
+                () => 1,
+            }]
+        });
+    }
+}
+
+fn build(pose: Pose, sprite: Option<&SpriteImage>) -> Model {
     let mut g = Grid::new();
+    let size = |s: u8| [6.8, 8.6, 10.2, 10.6][usize::from(s.min(3))];
+    match pose {
+        Pose::Pooka(left) => pooka(&mut g, [6.5, 6.5, 5.2], if left { 2 } else { -2 }),
+        Pose::Fygar { shut, flash } => fygar(&mut g, shut, if flash { WHITE } else { RED }),
+        Pose::Squashed { fygar: true } => fygar(&mut g, true, RED),
+        Pose::Squashed { fygar: false } => pooka(&mut g, [6.5, 6.5, 5.2], 0),
+        Pose::Swollen { fygar: true, size: 0 } => fygar(&mut g, false, RED),
+        Pose::Swollen { fygar, size: s } => {
+            let r = size(s);
+            if fygar {
+                round_fygar(&mut g, r);
+            } else {
+                pooka(&mut g, [r, r, r * 0.92], 0);
+            }
+            if s >= 3 {
+                burst(&mut g, r);
+            }
+        }
+        Pose::Ghost(_) => {
+            // The game's own eyes, bent around the front of a face.
+            for (i, p) in sprite.iter().flat_map(|s| s.pixels.iter().enumerate()) {
+                let s = sprite.expect("pixels come from it");
+                let (y, z) = ((i % s.w) as i32 - s.w as i32 / 2, (s.h - 1 - i / s.w) as i32 + 3);
+                if *p != 0 {
+                    let x = (6.0 * (1.0 - (y as f32 / 9.0).powi(2)).max(0.0).sqrt()).round() as i32;
+                    g.block([x - 5, x - 4], [y, y], [z, z], p & 0xFF_FFFF);
+                }
+            }
+        }
+        Pose::Rock { stage, sunk } => rock(&mut g, stage, sunk),
+        _ => return dig_dug(g, pose),
+    }
+    Model { faces: g.faces() }
+}
+
+fn dig_dug(mut g: Grid, pose: Pose) -> Model {
     match pose {
         Pose::Burst => {
             // The arcade's burst: a ring of white specks.
@@ -338,7 +644,7 @@ fn build(pose: Pose) -> Model {
                 arm(&mut g, side, [0.0, 6.5, 9.0]);
             }
         }
-        Pose::Caught(_) => {
+        Pose::Caught(_) | Pose::Crushed => {
             leg(&mut g, 1, 3, 0);
             leg(&mut g, -1, -3, 0);
             body(&mut g);
@@ -348,8 +654,9 @@ fn build(pose: Pose) -> Model {
                 arm(&mut g, side, [2.0 * side, 6.0, 7.0]);
             }
         }
+        _ => {}
     }
-    head(&mut g, matches!(pose, Pose::Caught(_)), pose == Pose::Startled);
+    head(&mut g, matches!(pose, Pose::Caught(_) | Pose::Crushed), pose == Pose::Startled);
     Model { faces: g.faces() }
 }
 
@@ -358,8 +665,8 @@ fn build(pose: Pose) -> Model {
 pub struct Figures(HashMap<Pose, Arc<Model>>);
 
 impl Figures {
-    pub fn model(&mut self, pose: Pose) -> Arc<Model> {
-        self.0.entry(pose).or_insert_with(|| Arc::new(build(pose))).clone()
+    pub fn model(&mut self, pose: Pose, sprite: &SpriteImage) -> Arc<Model> {
+        self.0.entry(pose).or_insert_with(|| Arc::new(build(pose, Some(sprite)))).clone()
     }
 }
 
@@ -373,52 +680,81 @@ pub struct Figure {
     pub axes: [[f32; 3]; 3],
     /// Brightness of each face direction.
     pub light: [f32; 6],
-    pub distance: f32,
     /// How much nearer to count him than he is, against the terrain, so the
     /// near edge of his tunnel doesn't hide his legs.
     pub lead: f32,
     pub fog: f32,
 }
 
-/// Stands Dig Dug at the sprite's place. `yaw` is the way he faces, as for a
-/// camera.
-pub fn place(
-    models: &mut Figures,
-    hf: &Heightfield,
-    cam: &Camera,
-    sprite: &SpriteImage,
-    (cx, cy): (f32, f32),
-    yaw: f32,
-) -> Option<Figure> {
-    let pose = Pose::of(sprite.code as u8, cx + cy)?;
+/// Where and how to stand a figure.
+#[derive(Clone, Copy, Debug)]
+pub struct Stand {
+    /// Middle of the sprite on the arcade screen.
+    pub at: (f32, f32),
+    /// The way it faces, as for a camera.
+    pub yaw: f32,
+    /// Height of the ground under it.
+    pub base: f32,
+    /// World units per cube.
+    pub scale: f32,
+    /// Move it nearer against the terrain (views from above).
+    pub over_dirt: bool,
+}
+
+/// How much nearer than they are to count things standing in tunnels, so
+/// the near edge of a tunnel, or the dirt, doesn't hide their feet.
+pub fn lead(hf: &Heightfield, cam: &Camera, z: f32) -> f32 {
+    (hf.dirt * z / cam.z.max(1.0) + 1.5).min(10.0)
+}
+
+/// Stands a character at its sprite's place, if it has a figure and is in
+/// front of the camera.
+pub fn place(models: &mut Figures, hf: &Heightfield, cam: &Camera, sprite: &SpriteImage, stand: Stand) -> Option<Figure> {
+    let (cx, cy) = stand.at;
+    let on_dirt = stand.base > hf.dirt * 0.5;
+    let pose = Pose::of_sprite(sprite, cx + cy, on_dirt)?;
     let wy = cy - FIELD_TOP as f32;
     let (f, _) = cam.basis();
     let z = (cx - cam.x) * f.0 + (wy - cam.y) * f.1;
     if !(0.0..FIELD_ROWS as f32).contains(&wy) || z < 1.5 || z > cam.far {
         return None;
     }
+    // Eyes in the dirt always look at you, as in the arcade; rocks show the
+    // side the arcade shows, and rock to and fro before they fall.
+    let yaw = match pose {
+        Pose::Ghost(_) => cam.yaw + TAU / 2.0,
+        Pose::Rock { .. } => TAU / 2.0 + if sprite.code == 0x1F { 0.25 } else { 0.0 },
+        _ => stand.yaw,
+    };
     let (s, c) = yaw.sin_cos();
     let (mut ahead, left, mut up) = ([s, -c, 0.0], [-c, -s, 0.0], [0.0, 0.0, 1.0f32]);
-    let mut at = [cx, wy, 0.0];
-    if let Pose::Caught(stage) = pose {
-        // Tips over backwards, a little further each time.
-        let (ts, tc) = (0.35 + 0.45 * f32::from(stage)).sin_cos();
+    let mut at = [cx, wy, stand.base];
+    let lean = match pose {
+        Pose::Caught(stage) => 0.35 + 0.45 * f32::from(stage),
+        Pose::Swollen { size: 0, .. } => 0.3,
+        _ => 0.0,
+    };
+    if lean > 0.0 {
+        // Tips over backwards.
+        let (ts, tc) = lean.sin_cos();
         (ahead, up) = (
             [ahead[0] * tc, ahead[1] * tc, ts],
             [-ahead[0] * ts, -ahead[1] * ts, tc],
         );
-        at[2] = 3.0 * ts;
+        at[2] += 3.0 * ts * stand.scale;
     }
     // Light from above, and from the lower left of the arcade screen.
     let lit = |n: [f32; 3]| 0.91 + 0.17 * n[2] - 0.05 * n[0] + 0.07 * n[1];
     let minus = |v: [f32; 3]| v.map(|k| -k);
+    let light = [ahead, minus(ahead), left, minus(left), up, minus(up)].map(lit);
+    let flat = if matches!(pose, Pose::Squashed { .. } | Pose::Crushed) { 0.5 } else { 1.0 };
+    let tall = up.map(|v| v * flat);
     Some(Figure {
-        model: models.model(pose),
+        model: models.model(pose, sprite),
         at,
-        axes: [ahead, left, up],
-        light: [ahead, minus(ahead), left, minus(left), up, minus(up)].map(lit),
-        distance: z,
-        lead: (hf.dirt * z / cam.z.max(1.0) + 1.5).min(10.0),
+        axes: [ahead, left, tall].map(|a| a.map(|v| v * stand.scale)),
+        light,
+        lead: if stand.over_dirt { lead(hf, cam, z) } else { 0.0 },
         fog: fog_amount(cam, z).min(1.0),
     })
 }
@@ -427,34 +763,30 @@ pub fn place(
 pub fn draw(list: &[Figure], cam: &Camera, out: &mut [u32], depth: &mut [f32], w: usize, h: usize, fog: u32) {
     let (f, r) = cam.basis();
     let focal = cam.focal(w);
-    let mut touched = Vec::new();
     for fig in list {
-        for face in &fig.model.faces {
+        'faces: for face in &fig.model.faces {
             let mut nearest = 0.0;
             let mut points = [(0.0f32, 0.0f32); 4];
             for (p, c) in points.iter_mut().zip(face.corners) {
                 let at = |k: usize| fig.at[k] + (0..3).map(|a| fig.axes[a][k] * c[a]).sum::<f32>();
                 let (x, y) = (at(0) - cam.x, at(1) - cam.y);
-                let z = (x * f.0 + y * f.1).max(0.3);
+                let z = x * f.0 + y * f.1;
+                if z < 0.5 {
+                    continue 'faces;
+                }
                 nearest += z / 4.0;
                 let lateral = x * r.0 + y * r.1;
                 *p = (w as f32 / 2.0 + lateral * focal / z, cam.horizon + (cam.z - at(2)) * focal / z);
             }
             let rgb = mix_rgb(scale_rgb(face.rgb, fig.light[face.dir as usize]), fog, fig.fog);
-            fill(&points, nearest - fig.lead, rgb, out, depth, &mut touched, w, h);
-        }
-        // Other sprites compare with his true distance.
-        touched.sort_unstable();
-        touched.dedup();
-        for i in touched.drain(..) {
-            depth[i] += fig.lead;
+            fill(&points, nearest - fig.lead, rgb, out, depth, w, h);
         }
     }
 }
 
-/// Fills a four-sided shape at one distance and notes the pixels it drew.
+/// Fills a four-sided shape at one distance.
 #[allow(clippy::too_many_arguments)]
-fn fill(p: &[(f32, f32); 4], z: f32, rgb: u32, out: &mut [u32], depth: &mut [f32], touched: &mut Vec<usize>, w: usize, h: usize) {
+fn fill(p: &[(f32, f32); 4], z: f32, rgb: u32, out: &mut [u32], depth: &mut [f32], w: usize, h: usize) {
     let top = p.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).max(0.0);
     let bottom = p.iter().map(|p| p.1).fold(0.0, f32::max).min(h as f32);
     for y in (top - 0.5).ceil().max(0.0) as usize..(bottom - 0.5).ceil().max(0.0) as usize {
@@ -471,7 +803,6 @@ fn fill(p: &[(f32, f32); 4], z: f32, rgb: u32, out: &mut [u32], depth: &mut [f32
         for x in (left - 0.5).ceil().max(0.0) as usize..((right - 0.5).ceil().max(0.0) as usize).min(w) {
             if z < depth[x * h + y] {
                 depth[x * h + y] = z;
-                touched.push(x * h + y);
                 out[y * w + x] = rgb;
             }
         }
@@ -484,7 +815,7 @@ mod tests {
 
     /// Colours seen from his right side, one per cube, top row first.
     fn side_view(pose: Pose) -> Vec<Vec<char>> {
-        let model = build(pose);
+        let model = build(pose, None);
         (0..14)
             .rev()
             .map(|z| {
@@ -523,10 +854,42 @@ mod tests {
 
     #[test]
     fn every_arcade_pose_has_a_figure_and_walking_alternates_legs() {
-        for code in (0x00..=0x09).chain([0x0C, 0x0D, 0x10, 0x11]).chain(0x14..=0x1B).chain([0x4C, 0x4D]) {
-            assert!(!build(Pose::of(code, 0.0).unwrap()).faces.is_empty());
+        for code in (0x00..=0x09).chain([0x0C, 0x0D, 0x10, 0x11]).chain(0x14..=0x1C).chain([0x4C, 0x4D]) {
+            assert!(!build(Pose::of(code, 0.0).unwrap(), None).faces.is_empty());
         }
         assert_eq!(Pose::of(0x66, 0.0), None);
         assert_ne!(Pose::of(0x06, 4.0), Pose::of(0x06, 12.0));
+    }
+
+    fn sprite(slot: usize, code: u8) -> SpriteImage {
+        let pixels = vec![0xFF00_0000 | RED; 13 * 13];
+        SpriteImage { slot, code, x: 0, y: 0, w: 13, h: 13, flip_x: false, pixels }
+    }
+
+    #[test]
+    fn enemies_and_rocks_have_figures_and_scores_do_not() {
+        for code in (0x20..=0x2B).chain(0x80..=0x85) {
+            let s = sprite(52, code);
+            let pose = Pose::of_sprite(&s, 0.0, false).unwrap();
+            assert!(!build(pose, Some(&s)).faces.is_empty(), "{code:02x}");
+        }
+        for code in [0x1E, 0x1F, 0x74, 0x75] {
+            assert!(Pose::of_sprite(&sprite(31, code), 0.0, true).is_some());
+        }
+        // The title screen's big letters and Dig Dug share these slots.
+        assert_eq!(Pose::of_sprite(&sprite(33, 0x87), 0.0, false), None);
+        assert_eq!(Pose::of_sprite(&sprite(50, 0x00), 0.0, false), None);
+    }
+
+    #[test]
+    fn enemies_grow_as_they_are_pumped() {
+        for fygar in [false, true] {
+            let tall = |size| {
+                let model = build(Pose::Swollen { fygar, size }, None);
+                model.faces.iter().flat_map(|f| f.corners).map(|c| c[2]).fold(0.0, f32::max)
+            };
+            assert!(tall(1) < tall(2));
+            assert!(tall(0) < tall(1));
+        }
     }
 }

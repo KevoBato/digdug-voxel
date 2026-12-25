@@ -56,6 +56,8 @@ pub struct SpriteImage {
     pub y: i32,
     pub w: usize,
     pub h: usize,
+    /// The hardware's left-right mirror flag.
+    pub flip_x: bool,
     /// `0` is transparent; otherwise `0xFF00_0000 | rgb`.
     pub pixels: Vec<u32>,
 }
@@ -90,6 +92,7 @@ impl SpriteImage {
             y: self.y + y0 as i32,
             w,
             h,
+            flip_x: self.flip_x,
             pixels,
         }
     }
@@ -158,6 +161,7 @@ impl SpriteImage {
             y: (cy - h as f32 / 2.0).round() as i32,
             w,
             h,
+            flip_x: self.flip_x,
             pixels,
         }
     }
@@ -382,6 +386,7 @@ impl Scene {
                 y: min_y,
                 w,
                 h,
+                flip_x: flags & 2 != 0,
                 pixels: vec![0; w * h],
             };
             let mut any = false;
@@ -551,6 +556,7 @@ pub fn synthetic_scene() -> Scene {
             y,
             w: 16,
             h: 16,
+            flip_x: false,
             pixels: vec![0; 256],
         };
         for py in 0..16 {
@@ -664,6 +670,7 @@ mod tests {
             y: 50,
             w: 32,
             h: 32,
+            flip_x: false,
             pixels,
         }
         .trimmed();
@@ -679,6 +686,7 @@ mod tests {
             y: 0,
             w: rows[0].len(),
             h: rows.len(),
+            flip_x: false,
             pixels: rows
                 .iter()
                 .flat_map(|r| r.bytes().map(|b| if b == b'.' { 0 } else { b as u32 }))
