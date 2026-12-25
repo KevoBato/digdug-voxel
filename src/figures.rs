@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+use crate::figure_files;
 use crate::modes::{fog_amount, mix_rgb, scale_rgb, Camera, Heightfield};
 use crate::scene::{SpriteImage, ENEMY_SLOTS, FIELD_ROWS, FIELD_TOP, PLAYER_SPRITE, ROCK_SLOTS};
 
@@ -30,7 +31,7 @@ const OY: i32 = 18;
 const OZ: i32 = 1;
 
 /// Face directions: +x, -x, +y, -y, +z, -z.
-const NORMALS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+pub(crate) const NORMALS: [[i32; 3]; 6] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
 /// Steps in a full walking cycle.
 const STEPS: u8 = 8;
@@ -666,7 +667,9 @@ pub struct Figures(HashMap<Pose, Arc<Model>>);
 
 impl Figures {
     pub fn model(&mut self, pose: Pose, sprite: &SpriteImage) -> Arc<Model> {
-        self.0.entry(pose).or_insert_with(|| Arc::new(build(pose, Some(sprite)))).clone()
+        self.0.entry(pose).or_insert_with(|| {
+            figure_files::model(pose).unwrap_or_else(|| Arc::new(build(pose, Some(sprite))))
+        }).clone()
     }
 }
 

@@ -1385,6 +1385,7 @@ struct TerrainCache {
 
 impl ModeRenderer {
     pub fn new(mode: ViewMode) -> Self {
+        crate::figure_files::prepare();
         Self {
             mode,
             voxel_camera: VoxelCamera::Overview,

@@ -141,8 +141,8 @@ fed once per tick, so speed and timing never change. Drawing is separate:
 ## Voxel characters
 
 In the 3D views Dig Dug, Pooka, Fygar and the rocks are solid figures,
-modelled by hand after their arcade pictures at one cube per pixel
-(`src/figures.rs`). They turn to face the way they move, and enemies swell,
+with four cubes to an arcade pixel (`assets/figures`, read by
+`src/figure_files.rs`). The eyes are made from the arcade picture. They turn to face the way they move, and enemies swell,
 burst and flatten. The eyes that drift through the dirt always face you. V
 switches to the flat arcade pictures and back. Fire, prizes and scores are
 still flat.
