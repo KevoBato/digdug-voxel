@@ -489,6 +489,54 @@ impl Camera {
     }
 }
 
+/// Some arcade cabinets run Linux on an upright screen, which has cameras and
+/// a layout of its own.
+pub fn is_upright(w: usize, h: usize) -> bool {
+    cfg!(target_os = "linux") && h > w
+}
+
+/// Cameras for an upright screen, `w` by `h`. They look down more steeply, so
+/// that the ground ahead fills the height instead of sky.
+mod upright {
+    use super::{Camera, FIELD_ROWS, FIELD_TOP, W};
+
+    /// Whole-number size of the score's letters, to fit the width.
+    pub fn score_scale(w: usize) -> usize {
+        (w.saturating_sub(16) / W).max(1)
+    }
+
+    /// Fits the whole field between the score and the lives.
+    pub fn overview(yaw: f32, w: usize, h: usize) -> Camera {
+        // How far the camera is from the field's near edge and far edge.
+        // Being this far away keeps the two about as wide as each other.
+        let (near, far) = (900.0, 900.0 + FIELD_ROWS as f32);
+        let focal = w as f32 * 0.98 * near / W as f32;
+        let tall = (h as f32 * 0.76).min(w as f32 * 1.25);
+        let height = tall / (focal * (1.0 / near - 1.0 / far));
+        let fov = 2.0 * (w as f32 / 2.0 / focal).atan();
+        let middle = (W as f32 / 2.0, FIELD_ROWS as f32 / 2.0);
+        let mut cam = Camera::looking_at(middle, yaw, (near + far) / 2.0, height, fov, w, h);
+        let lives = FIELD_TOP * score_scale(w) + 16;
+        cam.horizon = (h - lives) as f32 - height * focal / near;
+        (cam.far, cam.fog_start) = (3000.0, 2000.0);
+        cam
+    }
+
+    /// Follows from behind, with the target below the middle of the screen
+    /// so more shows of what is ahead.
+    pub fn behind(target: (f32, f32), yaw: f32, (dist, height): (f32, f32), fov: f32, w: usize, h: usize) -> Camera {
+        let mut cam = Camera::looking_at(target, yaw, dist, height, fov, w, h);
+        cam.horizon += h as f32 * 0.1;
+        (cam.far, cam.fog_start) = (1500.0, dist * 3.0);
+        cam
+    }
+
+    /// The follow camera sees more to begin with, so it zooms out less.
+    pub fn follow_zoom(zoom: f32) -> f32 {
+        if zoom > 1.0 { 1.0 + (zoom - 1.0) * 0.32 } else { zoom }
+    }
+}
+
 /// Facing latch (0 up, 2 right, 4 down, 6 left) to a camera yaw.
 pub fn yaw_for_facing(facing: u8) -> f32 {
     use std::f32::consts::{FRAC_PI_2, PI};
@@ -1278,6 +1326,9 @@ pub struct ModeRenderer {
     pub show_map: bool,
     /// Score, lives and map; off where there is no arcade picture.
     pub show_hud: bool,
+    /// The game fills the screen, so the classic view needs no frame or keys
+    /// on an upright one.
+    pub fullscreen: bool,
     pub relative_controls: bool,
     hf: Heightfield,
     depth: Vec<f32>,
@@ -1340,6 +1391,7 @@ impl ModeRenderer {
             orbit_yaw: 0.0,
             show_map: true,
             show_hud: true,
+            fullscreen: false,
             relative_controls: true,
             hf: Heightfield::new(),
             depth: Vec::new(),
@@ -1450,15 +1502,25 @@ impl ModeRenderer {
         let [left, top, right, bottom] = self.insets;
         // Some arcade cabinets have an upright screen. There the score must
         // fit the width, and the map goes below it.
-        let upright = cfg!(target_os = "linux") && h > w;
-        let widest = if upright { w.saturating_sub(16 + left + right) / W } else { usize::MAX };
-        let k = (h / 360).min(widest).max(1);
+        let upright = is_upright(w, h);
+        let k = if upright { upright::score_scale(w).min((h / 360).max(1)) } else { (h / 360).max(1) };
         // Score along the top, lives and round along the bottom-left.
         let bottom_y = h.saturating_sub(FIELD_TOP * k + 8 + bottom) as i32;
         for (y, row) in [(8 + top as i32, 0), (bottom_y, H - FIELD_TOP)] {
-            list.push(Overlay::Strip { x: 8 + left as i32, y, row, rows: FIELD_TOP, scale: k });
+            let mut x = 8 + left as i32;
+            if upright {
+                // In the middle, with its dark band going right across.
+                let strip = (W * k) as i32;
+                x = (w as i32 - strip) / 2;
+                for (x, w) in [(0, x), (x + strip, w as i32 - x - strip)] {
+                    list.push(Overlay::Dim { x, y, w, h: (FIELD_TOP * k) as i32, keep: 0.45 });
+                }
+            }
+            list.push(Overlay::Strip { x, y, row, rows: FIELD_TOP, scale: k });
         }
-        if self.show_map {
+        // An upright screen shows the whole field large enough without it.
+        let whole_field = self.mode == ViewMode::Voxel && self.voxel_camera == VoxelCamera::Overview;
+        if self.show_map && !(upright && whole_field) {
             let ih = if upright { w / 4 * H / W } else { h * 193 / 540 };
             let iw = ih * W / H;
             let below = if upright { FIELD_TOP * k + 8 } else { 0 };
@@ -1581,7 +1643,7 @@ impl ModeRenderer {
                 upright_player: false,
             };
         } else {
-            cam = match self.voxel_camera {
+            cam = 'cam: { match self.voxel_camera {
                 _ if chase => {
                     let (p, jumped) = self.track_player(0.25);
                     let yaw = self.track_yaw(scene, jumped, 0.12);
@@ -1590,11 +1652,18 @@ impl ModeRenderer {
                     // the camera pulls away.
                     let ahead = 14.0 * zoom;
                     let target = (p.0 + yaw.sin() * ahead, p.1 - yaw.cos() * ahead);
+                    if is_upright(w, h) {
+                        let away = (94.0 * zoom, 80.0 * zoom.powf(1.2));
+                        break 'cam upright::behind(target, yaw, away, 1.0, w, h);
+                    }
                     let (dist, height) = (94.0 * zoom, 46.0 * zoom.powf(1.2));
                     Camera::looking_at(target, yaw, dist, height, 1.1, w, h)
                 }
                 VoxelCamera::Overview => {
                     self.smooth_pos = None;
+                    if is_upright(w, h) {
+                        break 'cam upright::overview(self.orbit_yaw, w, h);
+                    }
                     let target = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.62);
                     Camera::looking_at(target, self.orbit_yaw, 520.0, 420.0, 0.72, w, h)
                 }
@@ -1606,10 +1675,15 @@ impl ModeRenderer {
                     let t = ((zoom - 1.0) / (Zoom::MAX - 1.0)).clamp(0.0, 1.0) * 0.8;
                     let mid = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.55);
                     let target = (p.0 + (mid.0 - p.0) * t, p.1 + (mid.1 - p.1) * t);
+                    if is_upright(w, h) {
+                        let zoom = upright::follow_zoom(zoom);
+                        let away = (150.0 * zoom, 170.0 * zoom);
+                        break 'cam upright::behind(target, self.orbit_yaw, away, 0.85, w, h);
+                    }
                     let (dist, height) = (120.0 * zoom, 95.0 * zoom);
                     Camera::looking_at(target, self.orbit_yaw, dist, height, 1.0, w, h)
                 }
-            };
+            } };
             (backdrop, fog) = (Backdrop::Sky, 0x90B0D8);
             // Characters stand up as cut-outs; rocks stay as raised blocks.
             style = BillboardStyle {
@@ -2106,7 +2180,7 @@ mod tests {
     fn score_and_map_fit_an_upright_screen() {
         let (w, h) = (1080, 1920);
         let mut list = Vec::new();
-        ModeRenderer::new(ViewMode::Voxel).hud_overlays(&mut list, w, h);
+        ModeRenderer::new(ViewMode::ThirdPerson).hud_overlays(&mut list, w, h);
         let mut score_bottom = 0;
         for o in &list {
             match *o {
@@ -2123,5 +2197,25 @@ mod tests {
             }
         }
         assert!(score_bottom > 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_whole_field_fills_an_upright_screen() {
+        for (w, h) in [(1080, 1920), (1440, 2560), (768, 1024), (720, 912)] {
+            let cam = upright::overview(0.0, w, h);
+            let focal = cam.focal(w);
+            let place = |x: f32, y: f32| {
+                let away = cam.y - y;
+                (w as f32 / 2.0 + (x - cam.x) * focal / away, cam.horizon + cam.z * focal / away)
+            };
+            let (near, far) = (place(0.0, FIELD_ROWS as f32), place(0.0, 0.0));
+            assert!(near.0 >= 0.0 && near.0 < w as f32 * 0.03, "{w}x{h}: {near:?}");
+            assert!(near.1 < h as f32 && far.1 > (FIELD_TOP * upright::score_scale(w)) as f32, "{w}x{h}: {far:?}");
+            assert!(near.1 - far.1 > h as f32 * 0.7);
+            let mut list = Vec::new();
+            ModeRenderer::new(ViewMode::Voxel).hud_overlays(&mut list, w, h);
+            assert!(!list.iter().any(|o| matches!(o, Overlay::Map { .. })));
+        }
     }
 }

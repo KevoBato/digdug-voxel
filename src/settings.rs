@@ -160,6 +160,7 @@ impl Settings {
 
     pub fn apply(&self, r: &mut ModeRenderer) {
         r.mode = self.view;
+        r.fullscreen = self.fullscreen;
         r.voxel_camera = self.camera;
         r.voxel_figures = self.figures;
         r.show_map = self.map;

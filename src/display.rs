@@ -125,6 +125,10 @@ impl WidePresenter {
         }
     }
 
+    pub fn has_pack(&self) -> bool {
+        self.hd.is_some()
+    }
+
     fn resize(&mut self, width: usize, height: usize) {
         if self.size == (width, height) {
             return;

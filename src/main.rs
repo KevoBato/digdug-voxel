@@ -15,7 +15,7 @@ use digdug_re::hardware::{
 use digdug_re::hd3d::{refresh_scene, Hd3d};
 use digdug_re::menu::{self, Action, Menu, Presses, Starter};
 use digdug_re::modes::{
-    counter_overlays, draw_counter, paint_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode,
+    counter_overlays, draw_counter, is_upright, paint_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode,
     VoxelCamera, VIEW3D_H, VIEW3D_W,
 };
 use digdug_re::pad::{self, PadState, Pads};
@@ -228,6 +228,9 @@ fn show_frame(
         window.update();
         return;
     }
+    let (win_w, win_h) = window.get_size();
+    // On an upright screen the picture alone fills the width.
+    let bare = renderer.fullscreen && is_upright(win_w, win_h) && !wide.has_pack();
     match renderer.mode {
         ViewMode::Classic => present(
             window,
@@ -235,7 +238,7 @@ fn show_frame(
             machine,
             arcade_fb,
             window_fb,
-            None,
+            bare.then_some(wide),
             show_telemetry,
             counter,
             menu,
