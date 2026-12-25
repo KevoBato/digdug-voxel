@@ -105,7 +105,21 @@ pub struct PlayerView {
     pub harpoon: bool,
 }
 
+/// High-resolution art for the 3D views, filled in by `hd3d` when a texture
+/// pack is in use. Pictures are `k` times the arcade size.
+#[derive(Clone, Debug)]
+pub struct HdArt {
+    pub k: usize,
+    /// The whole 224x288 background (dirt and sky) at `k` times the size.
+    pub bg: std::sync::Arc<Vec<u32>>,
+    /// One entry per `Scene::sprites` item: its trimmed image at `k` times
+    /// the size (`w * k` by `h * k`), or `None` to use the original.
+    pub sprites: Vec<Option<Vec<u32>>>,
+}
+
 pub struct Scene {
+    /// Replacement art from a texture pack, if one is loaded.
+    pub hd: Option<HdArt>,
     /// Background (dirt/sky) colour of every screen pixel.
     pub bg: Vec<u32>,
     /// Foreground character pixel colour, `0` when the pixel is not set.
@@ -142,6 +156,7 @@ fn is_dark(rgb: u32) -> bool {
 impl Scene {
     pub fn new() -> Self {
         Self {
+            hd: None,
             bg: vec![0; W * H],
             fg: vec![0; W * H],
             cells: vec![Cell::Blank; W * H],
@@ -162,6 +177,7 @@ impl Scene {
     /// Rebuilds the layers from the machine's shared RAM ($8000..$9FFF).
     pub fn update(&mut self, shared_ram: &[u8; 0x2000], video_latch: u8, roms: &DigDugRoms) {
         let r = |addr: u16| shared_ram[(addr - 0x8000) as usize];
+        self.hd = None;
         self.extract_tiles(shared_ram, video_latch, roms);
         self.extract_sprites(shared_ram, roms);
         self.in_game = (r(0x8400) & 0x40) != 0;

@@ -4,6 +4,7 @@ pub mod disasm;
 pub mod display;
 pub mod hardware;
 pub mod hd;
+pub mod hd3d;
 pub mod modes;
 mod namco51;
 pub mod player;

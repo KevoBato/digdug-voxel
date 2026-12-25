@@ -144,6 +144,19 @@ pub struct Heightfield {
     pub outside_height: Vec<f32>,
     /// Height of undug dirt for this view.
     pub dirt: f32,
+    /// What kind of surface each cell is, for texture-pack colouring.
+    pub kind: Vec<Surface>,
+    /// Texture-pack background and its scale, when a pack is loaded.
+    pub hd_bg: Option<(std::sync::Arc<Vec<u32>>, usize)>,
+}
+
+/// Surface kinds that take their colour from the background picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Other,
+    Dirt,
+    Tunnel,
+    Sky,
 }
 
 impl Default for Heightfield {
@@ -160,6 +173,8 @@ impl Heightfield {
             outside: vec![0; W * FIELD_ROWS],
             outside_height: vec![0.0; W * FIELD_ROWS],
             dirt: DIRT_HEIGHT,
+            kind: vec![Surface::Other; W * FIELD_ROWS],
+            hd_bg: None,
         }
     }
 
@@ -167,6 +182,7 @@ impl Heightfield {
     /// sprites are drawn separately as upright cut-outs.
     pub fn build(&mut self, scene: &Scene, extrude_rocks: bool, dirt: f32) {
         self.dirt = dirt;
+        self.hd_bg = scene.hd.as_ref().map(|hd| (hd.bg.clone(), hd.k));
         let dirt_height = dirt;
         for fy in 0..FIELD_ROWS {
             let sy = fy + FIELD_TOP;
@@ -201,6 +217,13 @@ impl Heightfield {
                 }
                 self.height[i] = h;
                 self.color[i] = c;
+                self.kind[i] = match (scene.cells[si], h == 0.0 || h == dirt_height) {
+                    (_, false) => Surface::Other,
+                    (Cell::Dirt, _) => Surface::Dirt,
+                    (Cell::Tunnel, _) => Surface::Tunnel,
+                    (Cell::Sky, _) => Surface::Sky,
+                    _ => Surface::Other,
+                };
                 let dirt_row = sy >= SKY_BOTTOM;
                 self.outside[i] = if scene.bg_enabled { bg } else { 0x101014 };
                 self.outside_height[i] = if scene.bg_enabled && dirt_row {
@@ -226,8 +249,28 @@ impl Heightfield {
                 if self.height[i] > 0.0 {
                     self.height[i] = 0.0;
                     self.color[i] = scale_rgb(self.outside[i], 0.3);
+                    self.kind[i] = Surface::Other;
                 }
             }
+        }
+    }
+
+    /// Texture-pack colour of the flat top at world point (x, y), when the
+    /// pack covers it. Tunnel floors get the same darkening as without a pack.
+    #[inline]
+    fn hd_top(&self, x: f32, y: f32) -> Option<u32> {
+        let (bg, k) = self.hd_bg.as_ref()?;
+        if x < 0.0 || y < 0.0 || x >= W as f32 || y >= FIELD_ROWS as f32 {
+            return None;
+        }
+        let cell = y as usize * W + x as usize;
+        let bx = ((x * *k as f32) as usize).min(W * k - 1);
+        let by = (((y + FIELD_TOP as f32) * *k as f32) as usize).min(H * k - 1);
+        let c = *bg.get(by * W * k + bx)?;
+        match self.kind[cell] {
+            Surface::Dirt | Surface::Sky => Some(c),
+            Surface::Tunnel => Some(scale_rgb(mix_rgb(c, 0x201810, 0.5), 0.45)),
+            Surface::Other => None,
         }
     }
 
@@ -257,6 +300,7 @@ impl Heightfield {
                 if self.height[i] >= self.dirt {
                     self.height[i] = DIG_AHEAD_HEIGHT;
                     self.color[i] = mix_rgb(self.color[i], 0xE8C890, 0.3);
+                    self.kind[i] = Surface::Other;
                 }
             }
         }
@@ -385,19 +429,18 @@ pub enum Backdrop {
 
 // --------------------------------------------------------------- rendering
 
-/// Lets worker threads write disjoint screen columns of one frame.
-#[derive(Clone, Copy)]
-struct Shared<T>(*mut T);
-unsafe impl<T> Send for Shared<T> {}
-unsafe impl<T> Sync for Shared<T> {}
-
 /// Front-to-back "voxel space" column renderer with face shading and fog.
-/// Columns are independent, so they are split across CPU threads.
+///
+/// Columns are drawn into `scratch` and `depth` stored column by column
+/// (pixel (x, y) at `x * h + y`), so each CPU thread writes its own
+/// contiguous memory; the colours are then copied into the row-major `out`.
+/// `depth` stays column-major for `draw_billboards`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_heightfield(
     hf: &Heightfield,
     cam: &Camera,
     out: &mut [u32],
+    scratch: &mut Vec<u32>,
     depth: &mut [f32],
     w: usize,
     h: usize,
@@ -405,42 +448,64 @@ pub fn render_heightfield(
     fog: u32,
 ) {
     assert!(out.len() >= w * h && depth.len() >= w * h);
-    for y in 0..h {
-        let t = y as f32 / h as f32;
-        let c = match backdrop {
-            Backdrop::Sky => mix_rgb(0x1838A0, 0x90B8F0, t),
-            Backdrop::Cave => mix_rgb(0x0A0604, 0x241810, t),
-        };
-        out[y * w..(y + 1) * w].fill(c);
+    if scratch.len() < w * h {
+        scratch.resize(w * h, 0);
     }
-    depth[..w * h].fill(f32::INFINITY);
-
+    let gradient: Vec<u32> = (0..h)
+        .map(|y| {
+            let t = y as f32 / h as f32;
+            match backdrop {
+                Backdrop::Sky => mix_rgb(0x1838A0, 0x90B8F0, t),
+                Backdrop::Cave => mix_rgb(0x0A0604, 0x241810, t),
+            }
+        })
+        .collect();
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .clamp(1, 8);
-    let out_ptr = Shared(out.as_mut_ptr());
-    let depth_ptr = Shared(depth.as_mut_ptr());
+        .clamp(1, 16);
     let chunk = w.div_ceil(threads);
+    let gradient = &gradient;
     std::thread::scope(|scope| {
-        for t in 0..threads {
-            let cols = (t * chunk)..((t + 1) * chunk).min(w);
+        let colours = scratch[..w * h].chunks_mut(chunk * h);
+        let depths = depth[..w * h].chunks_mut(chunk * h);
+        for (t, (colour, dep)) in colours.zip(depths).enumerate() {
             scope.spawn(move || {
-                for col in cols {
-                    // SAFETY: each thread writes only its own columns, inside w*h.
-                    unsafe { render_column(hf, cam, out_ptr, depth_ptr, w, h, fog, col) };
+                for (i, (c, d)) in colour.chunks_mut(h).zip(dep.chunks_mut(h)).enumerate() {
+                    c.copy_from_slice(gradient);
+                    d.fill(f32::INFINITY);
+                    render_column(hf, cam, c, d, w, h, fog, t * chunk + i);
+                }
+            });
+        }
+    });
+    // Column-major to row-major, in bands of rows and blocks of columns.
+    let band = h.div_ceil(threads);
+    let scratch = &scratch[..];
+    std::thread::scope(|scope| {
+        for (b, rows) in out[..w * h].chunks_mut(band * w).enumerate() {
+            scope.spawn(move || {
+                let y0 = b * band;
+                let lines = rows.len() / w;
+                for x0 in (0..w).step_by(64) {
+                    let x1 = (x0 + 64).min(w);
+                    for dy in 0..lines {
+                        let line = &mut rows[dy * w..dy * w + w];
+                        for x in x0..x1 {
+                            line[x] = scratch[x * h + y0 + dy];
+                        }
+                    }
                 }
             });
         }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn render_column(
+fn render_column(
     hf: &Heightfield,
     cam: &Camera,
-    out: Shared<u32>,
-    depth: Shared<f32>,
+    out: &mut [u32],
+    depth: &mut [f32],
     w: usize,
     h: usize,
     fog: u32,
@@ -453,13 +518,33 @@ unsafe fn render_column(
     let dx = f.0 + r.0 * u;
     let dy = f.1 + r.1 * u;
     let mut ybuf = h as i32;
-    let mut z = 0.3f32;
+    // Anything nearer than where the bottom screen row meets the tallest
+    // terrain is below the screen, so start there (a big saving for the
+    // high overview camera).
+    let below_bottom = h as f32 - cam.horizon;
+    let tallest = hf.dirt + 3.0;
+    let mut z = if below_bottom > 0.0 && cam.z > tallest {
+        ((cam.z - tallest) * focal / below_bottom).max(0.3) * 0.98
+    } else {
+        0.3
+    };
     let mut prev: Option<(f32, i32, i32)> = None;
-    // Finer steps on bigger screens keep thin tunnel walls from flickering.
-    let step_scale = (540.0 / h as f32).clamp(0.4, 1.0);
+    // Steps no longer than a cell nearby, and about one screen pixel's
+    // footprint far away, so thin tunnel walls never flicker.
+    let near_step = 0.25f32;
+    let far_step = 1.2 / focal;
     while z < cam.far && ybuf > 0 {
-        let (hgt, color, cx, cy) = hf.sample(cam.x + dx * z, cam.y + dy * z);
-        let sy = (cam.horizon + (cam.z - hgt) / z * focal) as i32;
+        let (sx, sy_world) = (cam.x + dx * z, cam.y + dy * z);
+        // Fast path inside the field; `sample` handles the world beyond it.
+        let (hgt, color, cx, cy) =
+            if sx >= 0.0 && sy_world >= 0.0 && sx < W as f32 && sy_world < FIELD_ROWS as f32 {
+                let (cx, cy) = (sx as i32, sy_world as i32);
+                let i = cy as usize * W + cx as usize;
+                (hf.height[i], hf.color[i], cx, cy)
+            } else {
+                hf.sample(sx, sy_world)
+            };
+        let sy = (cam.horizon + (cam.z - hgt) * focal / z) as i32;
         if sy < ybuf {
             let shade = match prev {
                 Some((ph, pcx, _)) if hgt > ph + 0.01 => {
@@ -474,27 +559,45 @@ unsafe fn render_column(
             let fog_t = ((z - cam.fog_start) / (cam.far - cam.fog_start))
                 .max(0.0)
                 .powf(1.4);
-            let c = mix_rgb(scale_rgb(color, shade), fog, fog_t);
+            let c = if fog_t > 0.0 {
+                mix_rgb(scale_rgb(color, shade), fog, fog_t)
+            } else {
+                scale_rgb(color, shade)
+            };
             // Dirt wall faces carry the dirt's own speckle pattern down
             // their height, so tunnel walls aren't flat bands of colour.
             let textured = shade < 1.0 && (hgt - hf.dirt).abs() < 0.01;
             let top = sy.max(0);
+            let hd_top = shade == 1.0 && hf.hd_bg.is_some() && cam.z > hgt;
             for y in top..ybuf {
-                let o = y as usize * w + col;
-                let px = if textured {
+                let o = y as usize;
+                let below = y as f32 + 0.5 - cam.horizon;
+                let hd = if hd_top && below > 0.0 {
+                    // Where this pixel's ray meets the flat top, for full detail.
+                    let zp = (cam.z - hgt) * focal / below;
+                    hf.hd_top(cam.x + dx * zp, cam.y + dy * zp).map(|t| (t, zp))
+                } else {
+                    None
+                };
+                let px = if let Some((t, zp)) = hd {
+                    let ft = ((zp - cam.fog_start) / (cam.far - cam.fog_start))
+                        .max(0.0)
+                        .powf(1.4);
+                    mix_rgb(t, fog, ft)
+                } else if textured {
                     let hz = cam.z - (y as f32 + 0.5 - cam.horizon) * z / focal;
                     let t = hf.wall_texel(cx, cy, (hf.dirt - hz) * DIRT_HEIGHT / hf.dirt);
                     mix_rgb(scale_rgb(t, shade), fog, fog_t)
                 } else {
                     c
                 };
-                *out.0.add(o) = px;
-                *depth.0.add(o) = z;
+                out[o] = px;
+                depth[o] = z;
             }
             ybuf = top;
         }
         prev = Some((hgt, cx, cy));
-        z += (0.2 + z * 0.006) * step_scale;
+        z += near_step.max(z * far_step).min(1.0);
     }
 }
 
@@ -524,7 +627,13 @@ pub fn draw_billboards(
 ) {
     let (f, r) = cam.basis();
     let focal = cam.focal(w);
-    for spr in &scene.sprites {
+    for (index, spr) in scene.sprites.iter().enumerate() {
+        let hd = scene.hd.as_ref().and_then(|art| {
+            art.sprites
+                .get(index)
+                .and_then(|p| p.as_ref())
+                .map(|p| (p, art.k))
+        });
         if skip(spr) {
             continue;
         }
@@ -566,19 +675,30 @@ pub fn draw_billboards(
             }
             for x in x_start..x_end {
                 let o = y * w + x;
-                if zf >= depth[o] {
+                let d = x * h + y;
+                if zf >= depth[d] {
                     continue;
                 }
-                let u = ((x as f32 + 0.5 - left) / (right - left) * spr.w as f32) as usize;
+                let uf = (x as f32 + 0.5 - left) / (right - left);
+                let u = (uf * spr.w as f32) as usize;
                 if u >= spr.w {
                     continue;
                 }
-                let p = spr.pixels[v * spr.w + u];
+                let p = match hd {
+                    Some((pixels, k)) => {
+                        let (hw, hh) = (spr.w * k, spr.h * k);
+                        let vf = (y as f32 + 0.5 - top) / (bottom - top);
+                        let hu = ((uf * hw as f32) as usize).min(hw - 1);
+                        let hv = ((vf * hh as f32) as usize).min(hh - 1);
+                        pixels[hv * hw + hu]
+                    }
+                    None => spr.pixels[v * spr.w + u],
+                };
                 if p == 0 {
                     continue;
                 }
                 out[o] = mix_rgb(p & 0xFFFFFF, fog, fog_t);
-                depth[o] = zf;
+                depth[d] = zf;
             }
         }
     }
@@ -733,7 +853,8 @@ fn draw_pump_hud(out: &mut [u32], w: usize, h: usize, firing: bool, frame: u32) 
 
 // ------------------------------------------------------------- view state
 
-/// Largest 3D frame drawn; bigger windows stretch it.
+/// Default largest 3D frame; bigger windows stretch it. `set_max_size`
+/// raises it (for example to 3840x2160 with `--3d-4k`).
 pub const MAX_3D_W: usize = 1920;
 pub const MAX_3D_H: usize = 1080;
 
@@ -746,7 +867,9 @@ pub struct ModeRenderer {
     pub relative_controls: bool,
     hf: Heightfield,
     depth: Vec<f32>,
+    scratch: Vec<u32>,
     size: (usize, usize),
+    max_size: (usize, usize),
     smooth_pos: Option<(f32, f32)>,
     smooth_yaw: f32,
     frame: u32,
@@ -762,6 +885,8 @@ impl ModeRenderer {
             relative_controls: true,
             hf: Heightfield::new(),
             depth: Vec::new(),
+            scratch: Vec::new(),
+            max_size: (MAX_3D_W, MAX_3D_H),
             size: (VIEW3D_W, VIEW3D_H),
             smooth_pos: None,
             smooth_yaw: 0.0,
@@ -769,11 +894,17 @@ impl ModeRenderer {
         }
     }
 
-    /// Draw the 3D views at the window's size (capped at 1920x1080, 16:9 kept).
+    /// Largest frame the 3D views draw; bigger windows are stretched.
+    pub fn set_max_size(&mut self, width: usize, height: usize) {
+        self.max_size = (width.max(320), height.max(180));
+    }
+
+    /// Draw the 3D views at the window's size (capped at the max size).
     pub fn set_output_size(&mut self, width: usize, height: usize) {
         let (mut w, mut h) = (width.max(320), height.max(180));
-        if w > MAX_3D_W || h > MAX_3D_H {
-            let k = (MAX_3D_W as f32 / w as f32).min(MAX_3D_H as f32 / h as f32);
+        let (mw, mh) = self.max_size;
+        if w > mw || h > mh {
+            let k = (mw as f32 / w as f32).min(mh as f32 / h as f32);
             w = (w as f32 * k) as usize;
             h = (h as f32 * k) as usize;
         }
@@ -856,6 +987,7 @@ impl ModeRenderer {
                     &self.hf,
                     &cam,
                     out,
+                    &mut self.scratch,
                     &mut self.depth,
                     w,
                     h,
@@ -913,7 +1045,17 @@ impl ModeRenderer {
                 } else {
                     (Backdrop::Cave, 0x0C0806)
                 };
-                render_heightfield(&self.hf, &cam, out, &mut self.depth, w, h, backdrop, fog);
+                render_heightfield(
+                    &self.hf,
+                    &cam,
+                    out,
+                    &mut self.scratch,
+                    &mut self.depth,
+                    w,
+                    h,
+                    backdrop,
+                    fog,
+                );
                 let firing = scene.player.map(|pl| pl.harpoon).unwrap_or(false);
                 let player = scene.player;
                 // The arcade's flat hose and arrow are replaced by the pump
@@ -1060,12 +1202,15 @@ mod tests {
     }
 
     #[test]
-    fn output_size_follows_the_window_up_to_1080p() {
+    fn output_size_follows_the_window_up_to_4k() {
         let mut r = ModeRenderer::new(ViewMode::Voxel);
         r.set_output_size(1280, 720);
         assert_eq!(r.frame_size(), (1280, 720));
         r.set_output_size(3840, 2160);
         assert_eq!(r.frame_size(), (1920, 1080));
+        r.set_max_size(3840, 2160);
+        r.set_output_size(7680, 4320);
+        assert_eq!(r.frame_size(), (3840, 2160));
         r.mode = ViewMode::Classic;
         assert_eq!(r.frame_size(), (W, H));
     }
@@ -1101,6 +1246,7 @@ mod tests {
             &hf,
             &cam,
             &mut out,
+            &mut Vec::new(),
             &mut depth,
             VIEW3D_W,
             VIEW3D_H,
@@ -1108,7 +1254,7 @@ mod tests {
             0,
         );
         // Screen edges above the horizon are close walls, not far away.
-        assert!(depth[200 * VIEW3D_W + 5] < 30.0);
-        assert!(depth[200 * VIEW3D_W + VIEW3D_W - 5] < 30.0);
+        assert!(depth[5 * VIEW3D_H + 200] < 30.0);
+        assert!(depth[(VIEW3D_W - 5) * VIEW3D_H + 200] < 30.0);
     }
 }

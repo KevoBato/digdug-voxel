@@ -98,3 +98,19 @@ cube voxels with lighting, smooth camera angles and higher resolutions, the
 next step is a GPU renderer with wgpu (plus winit for the window), fed by the
 same `Scene`. Suggested order: check these modes with real ROMs, tune the
 first-person controls, then move the 3D views to wgpu.
+
+## Texture packs in 3D
+
+With `--texture-pack FOLDER` (see the widescreen HD view), the voxel and
+first-person views also use the pack: dirt and sky tops are coloured from
+the pack's background picture at full detail, and every character cut-out is
+rebuilt from the pack's sprites. Heights still follow the arcade's 8x8 tiles.
+
+```powershell
+cargo run --locked --release --bin digdug -- --texture-pack packs\scale4x --mode fp --fullscreen
+cargo run --locked --release --bin digdug -- --texture-pack packs\scale4x --snapshot-modes
+```
+
+The 3D views draw at the window size up to 1920x1080. Add `--3d-4k` to allow
+up to 3840x2160; the CPU renderer is several times slower there.
+

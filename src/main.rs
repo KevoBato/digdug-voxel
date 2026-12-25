@@ -7,15 +7,19 @@ use digdug_re::hardware::{
     DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
     INPUT_START2, INPUT_UP,
 };
+use digdug_re::hd3d::Hd3d;
 use digdug_re::modes::{ModeRenderer, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
+use digdug_re::texture_pack::TexturePack;
 use digdug_re::video::{
     render_arcade_frame, render_workbench_window, save_png, ARCADE_HEIGHT, ARCADE_WIDTH,
     ARCADE_WINDOW_WIDTH, TELEMETRY_WINDOW_WIDTH, WINDOW_HEIGHT,
 };
 use minifb::{Key, KeyRepeat, Window, WindowOptions};
 
+// `--3d-4k` lets the voxel and first-person views draw up to 3840x2160
+// (they stop at 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
     "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [Q/E] Orbit  [M] Map";
 
@@ -38,7 +42,7 @@ fn window_title(renderer: &ModeRenderer) -> String {
 
 /// Plays a short scripted game and saves a PNG of every view mode, so the
 /// new modes can be checked with real ROMs without a window.
-fn snapshot_modes(machine: &mut DigDugMachine) {
+fn snapshot_modes(machine: &mut DigDugMachine, mut hd3d: Option<Hd3d>) {
     let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut scene = Scene::new();
     let mut wide = WidePresenter::new(false);
@@ -73,6 +77,14 @@ fn snapshot_modes(machine: &mut DigDugMachine) {
             machine.bus.video_latch,
             &machine.bus.roms,
         );
+        if let Some(hd) = hd3d.as_mut() {
+            hd.apply(
+                &mut scene,
+                &machine.bus.shared_ram,
+                machine.bus.video_latch,
+                &machine.bus.roms,
+            );
+        }
         let wide_frame = wide.present(machine, &arcade_fb, VIEW3D_W, VIEW3D_H);
         save_png(
             &dir.join(format!("frame{f}_widescreen.png")),
@@ -110,6 +122,22 @@ fn snapshot_modes(machine: &mut DigDugMachine) {
     println!("Saved view-mode screenshots to {}", dir.display());
 }
 
+/// Opens the texture pack a second time for the 3D views, if one was chosen.
+fn open_hd3d(display: &DisplayOptions) -> Option<Hd3d> {
+    let folder = display.texture_pack.as_ref()?;
+    match TexturePack::open(folder) {
+        Ok(pack) => {
+            let hd = Hd3d::new(pack);
+            eprintln!("3D views use the texture pack at {}x", hd.scale());
+            Some(hd)
+        }
+        Err(e) => {
+            eprintln!("digdug: {e}");
+            None
+        }
+    }
+}
+
 /// Draws the frame in the current view mode.
 #[allow(clippy::too_many_arguments)]
 fn show_frame(
@@ -121,6 +149,7 @@ fn show_frame(
     renderer: &mut ModeRenderer,
     scene: &mut Scene,
     mode_fb: &mut Vec<u32>,
+    hd3d: Option<&mut Hd3d>,
     show_telemetry: bool,
 ) {
     match renderer.mode {
@@ -132,6 +161,14 @@ fn show_frame(
                 machine.bus.video_latch,
                 &machine.bus.roms,
             );
+            if let Some(hd) = hd3d {
+                hd.apply(
+                    scene,
+                    &machine.bus.shared_ram,
+                    machine.bus.video_latch,
+                    &machine.bus.roms,
+                );
+            }
             let (w, h) = renderer.render(scene, &arcade_fb[..], mode_fb);
             window
                 .update_with_buffer(&mode_fb[..w * h], w, h)
@@ -211,7 +248,7 @@ fn main() {
     let mut show_telemetry = false;
 
     if args.iter().any(|a| a == "--snapshot-modes") {
-        snapshot_modes(&mut machine);
+        snapshot_modes(&mut machine, open_hd3d(&display));
         return;
     }
 
@@ -377,6 +414,10 @@ fn main() {
     let mut scene = Scene::new();
     let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];
     let mut relative = RelativeControls::default();
+    let mut hd3d = open_hd3d(&display);
+    if args.iter().any(|a| a == "--3d-4k") {
+        renderer.set_max_size(3840, 2160);
+    }
 
     println!(
         "[1/3] ({:?}) Opening Arcade Window ({}x{})...",
@@ -461,6 +502,7 @@ fn main() {
         &mut renderer,
         &mut scene,
         &mut mode_fb,
+        hd3d.as_mut(),
         show_telemetry,
     );
 
@@ -662,6 +704,7 @@ fn main() {
             &mut renderer,
             &mut scene,
             &mut mode_fb,
+            hd3d.as_mut(),
             show_telemetry,
         );
 
