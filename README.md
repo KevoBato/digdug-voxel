@@ -10,8 +10,9 @@ The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/dec
   <img src="docs/screenshot_inspector.png" alt="Dig Dug Live Hardware & Memory Inspector" width="540" />
 </p>
 
-This version adds widescreen, voxel, first-person and third-person views with solid voxel characters,
-controller support, an in-game menu and an iPhone app.
+This version is built on [Suspence00/digdug-decomp](https://github.com/Suspence00/digdug-decomp). It
+adds widescreen, voxel, first-person and third-person views with solid voxel characters, controller
+support, an in-game menu and an iPhone app.
 
 <p align="center">
   <img src="docs/screenshot_voxel.png" alt="Voxel view: Dig Dug tunnelling towards a Pooka" width="460" />
@@ -26,34 +27,96 @@ controller support, an in-game menu and an iPhone app.
 
 ---
 
+## Quick start
+
+You need your own `digdug.zip` (the MAME set, Rev 2). Downloads are on this repository's Releases page.
+
+- **Windows:** put `digdug-windows-x86_64.exe` in a folder of its own, such as in Documents, and run it.
+  Choose your `digdug.zip` when it asks. It only asks once.
+- **iPhone:** see [iPhone](#iphone).
+
+Press **`Esc`**, or **Back** on a controller, for the menu, and choose **NEW GAME**. It puts the coins in
+for you.
+
+---
+
 ## Controls
+
+### Keyboard
 
 | Key | Action |
 | :--- | :--- |
-| **`5`** or **`C`** | Insert Coin |
-| **`1`** or **`Enter`** | Start 1-Player Game |
-| **`2`** | Start 2-Player Game (Alternating, requires 2 credits) |
-| **`Arrow Keys`** or **`WASD`** | Move Dig Dug (4-way arcade priority) |
-| **`Space`**, **`Z`**, or **`Left Ctrl`** | Fire / Pump Harpoon |
-| **`Tab`** | Toggle Live Hardware & Memory Inspector Panel |
-| **`R`** | Warm Reset Arcade Cabinet |
-| **`Esc`** | Quit |
+| **`Esc`** | Open or close the menu, which pauses the game |
+| **`Arrow Keys`** or **`WASD`** | Move Dig Dug, or move around the menu |
+| **`Space`**, **`Z`**, or **`Left Ctrl`** | Throw the harpoon and pump |
+| **`5`** or **`C`** | Insert a coin |
+| **`1`** or **`Enter`** | Start a 1-player game (needs 1 credit) |
+| **`2`** | Start a 2-player game, taking turns (needs 2 credits) |
+| **`R`** | Restart the arcade machine, keeping high scores |
 
-### Display options
+### Views
+
+| Key | Action |
+| :--- | :--- |
+| **`F1`** | Classic arcade view |
+| **`F2`** | Widescreen |
+| **`F3`** | Voxel |
+| **`F4`** | First person |
+| **`F6`** | Third person |
+| **`F5`** | Voxel camera: the whole field, or following Dig Dug |
+| **Mouse wheel**, **`+`** / **`-`**, or **`Page Up`** / **`Page Down`** | Zoom in the voxel and third-person views |
+| **`Q`** / **`E`** | Turn the voxel camera |
+| **`M`** | Show or hide the small map in the 3D views |
+| **`V`** | 3D or flat characters |
+| **`T`** | First- and third-person steering: turn left and right, or move in map directions |
+| **`Tab`** | Show or hide the hardware and memory inspector (classic view, in a window) |
+| **`F10`** | Show or hide the frame rate |
+| **`F11`** | Full screen |
+
+### Controller (Windows and iPhone)
+
+Buttons are named as on an Xbox controller; PlayStation, Nintendo and other controllers use the ones in
+the same places.
+
+| Button | Action |
+| :--- | :--- |
+| **D-pad** or **left stick** | Move |
+| **A**, **X**, or **right trigger** | Throw the harpoon and pump |
+| **Start** | Start a game, or pause |
+| **Back** | Open or close the menu |
+| **LB** / **RB** | Change the view |
+| **Right stick** | Zoom (up and down) and turn the voxel camera (sideways) |
+| **Click right stick** | Change the voxel camera |
+| **Y** | Show or hide the small map |
+
+In the menu, **A** chooses and **B** goes back.
+
+### The menu
+
+The menu also sets the volume, picture, frame rate limit, lives, difficulty, 3D steering and stick dead
+zone. Lives and difficulty change with the next new game. Settings are kept in `digdug-settings.txt`.
+
+### Command-line options
 
 | Option | Effect |
 | :--- | :--- |
-| `--fullscreen` | Borderless full screen on the primary monitor, with the dirt art continued to the sides |
-| `--window-size 1280x720` | The same widescreen view in a resizable window |
-| `--integer-scale` | Whole-number scaling only (black bars above and below on 1080p) |
-| `--texture-pack FOLDER` | Replace the art in the widescreen view with high-resolution PNGs |
+| `--mode VIEW` | Start in `classic`, `wide`, `voxel`, `fp` or `third-person` |
+| `--fullscreen` | Borderless full screen on the primary monitor, starting in the widescreen view |
+| `--window-size 1280x720` | Start in the widescreen view in a window of this size |
+| `--integer-scale` | Whole-number scaling only in the widescreen view (black bars above and below on 1080p) |
+| `--texture-pack FOLDER` | Replace the art in the widescreen and 3D views with high-resolution PNGs |
+| `--fps N` | Limit the frame rate, or `unlimited`; the game itself always runs at arcade speed |
+| `--show-fps` | Show the frame rate |
+| `--cpu` | Draw on the processor instead of the graphics card |
+| `--3d-4k` | With `--cpu`, draw the 3D views at up to 3840x2160 instead of 1920x1080 |
+| `--settings FILE` | Keep settings in another file |
 
 To make a pack, run `digdug --dump-art art_dump`, then replace the PNGs with larger ones of the same
 name; `manifest.json` in the dump explains the names. `digdug --upscale-art art_dump texture_packs/scale4x`
 makes a simple 4x pack for testing. Dumps and packs made from them contain copyrighted art, so both
 folders are ignored by Git.
 
-The widescreen view has no inspector panel. `--dump-scene FRAMES` prints the decoded scene as JSON
+`--dump-scene FRAMES` prints the decoded scene as JSON
 without opening a window; see [`src/scene_dump.rs`](src/scene_dump.rs) for its options.
 
 ---
@@ -139,10 +202,22 @@ recording, reports actual gameplay coverage, and explains the measured route dri
 
 ## iPhone
 
-`bash ios/build.sh` on a Mac makes `target/ios/DigDug.ipa`, unsigned, for sideloading; the
-"iPhone app" workflow builds the same file on GitHub. It has no ROMs: the app asks for your
-`digdug.zip` when it first starts. Drag on the left to move, touch the right to pump, or connect a
-controller. A texture pack goes in a `texture_pack` folder in the app's folder in Files.
+The app needs iOS 15 or later. `digdug-iphone.ipa` on the Releases page is unsigned, so install it with a
+sideloading app. It has no ROMs: it asks for your `digdug.zip` when it first starts, so put that in the
+Files app beforehand.
+
+| Touch | Action |
+| :--- | :--- |
+| Touch the right side | Start a game, then throw the harpoon and pump |
+| Drag on the left side | Move |
+| **MENU** | Open the menu, which pauses the game; tap a line to choose or change it |
+| **VIEW** | Next view |
+
+The on-screen buttons hide while you use a controller. A texture pack goes in a `texture_pack` folder in
+the app's folder in Files.
+
+To build it yourself, run `bash ios/build.sh` on a Mac, which makes `target/ios/DigDug.ipa`; the "iPhone
+app" workflow builds the same file on GitHub.
 
 The simulator's software renderer drops some triangles that reach past the screen's edge, so gaps
 in `ios/simulator-test.sh` pictures are not the game's doing.
@@ -153,7 +228,7 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 
 | File | Description |
 | :--- | :--- |
-| [`src/main.rs`](src/main.rs) | Window creation, keyboard input polling, 60 Hz frame pacing, and `--headless-test` runner |
+| [`src/main.rs`](src/main.rs) | Window creation, keyboard and controller input, 60 Hz game ticks, and `--headless-test` runner |
 | [`src/hardware.rs`](src/hardware.rs) | Triple-CPU scheduler (`CPU 0`, `CPU 1`, `CPU 2`), shared 8 KB RAM (`$8000-$9FFF`), and Namco `06XX`/`51XX`/`53XX` custom I/O chips |
 | [`src/decomp.rs`](src/decomp.rs) | Translated CPU 0, CPU 1, and CPU 2 routines (`step_human_cpu0`, `step_human_cpu1`, `step_human_cpu2`) and `GameStateSnapshot` |
 | [`src/player.rs`](src/player.rs) | Directions, positions, turns, two-pixel movement, bounds and rock probes; [`src/player/tunnels.rs`](src/player/tunnels.rs) handles tile sampling/contact and [`src/player/legacy.rs`](src/player/legacy.rs) preserves the processor boundary |
@@ -164,6 +239,13 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | [`src/video.rs`](src/video.rs) | Upright `224x288` CRT scanline renderer (36x28 tilemap + 64 hardware sprites in `16x16`/`32x32` flip modes), top control bar, and `[Tab]` hardware/memory inspector |
 | [`src/audio.rs`](src/audio.rs) | Real-time 44.1 kHz 3-channel Namco WSG wavetable synthesizer driven by dual 120 Hz sub-frame register snapshots |
 | [`src/rom.rs`](src/rom.rs) | Runtime loader, `digdug.zip` auto-extractor, and ROT90 tile/sprite/PROM decoder |
+| [`src/menu.rs`](src/menu.rs) | In-game menu for keyboard, controller and touch |
+| [`src/pad.rs`](src/pad.rs) | Controller input |
+| [`src/modes.rs`](src/modes.rs) | Widescreen, voxel, first-person and third-person views and their cameras |
+| [`src/figures.rs`](src/figures.rs) | Voxel characters and rocks |
+| [`src/gpu.rs`](src/gpu.rs) | Drawing the 3D views on the graphics card |
+| [`src/setup_screen.rs`](src/setup_screen.rs) | The Windows screen that asks for `digdug.zip` |
+| [`src/mobile.rs`](src/mobile.rs), [`src/ios.rs`](src/ios.rs), [`ios/`](ios) | iPhone app |
 | [`src/z80.rs`](src/z80.rs) | Z80 register file, ALU flag helpers, and `Z80Bus` trait |
 | [`src/bin/analyze.rs`](src/bin/analyze.rs) | Control-flow analyzer that generates annotated Z80 listings and the reverse-engineering report |
 | [`disasm/REVERSE_ENGINEERING_REPORT.md`](disasm/REVERSE_ENGINEERING_REPORT.md) | Reverse-engineered memory map (`$6800-$B840`), hardware register reference, and Round 256 kill-screen analysis |
