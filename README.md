@@ -48,7 +48,8 @@ without opening a window; see [`src/scene_dump.rs`](src/scene_dump.rs) for its o
 
 > **Note:** No copyrighted ROM or PROM data is included in this repository or embedded in compiled binaries. You must supply your own legally obtained **Dig Dug (Rev 2)** arcade ROM set.
 
-You can provide the ROMs in either of two ways:
+On Windows, just start the game: it asks for your `digdug.zip` and remembers the ROMs. You can also
+provide them in either of two ways:
 
 1. **Drop in `digdug.zip` directly:** Place your MAME `digdug.zip` archive in the project root (or in the same folder as the `digdug` executable). On first launch, it will automatically extract the required ROM chips into `roms/extracted/`.
 2. **Pre-extracted directory:** Extract your Dig Dug ROM/PROM files into `roms/extracted/` at the root of the repository (or next to the `digdug` executable):

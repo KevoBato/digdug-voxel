@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod rom_prompt;
+
 use std::path::Path;
 use std::time::Instant;
 
@@ -290,26 +293,22 @@ fn show_frame(
     }
 }
 
-fn show_rom_error_and_exit(err: &str) -> ! {
-    let msg = format!(
-        "{}\n\nHow to fix:\n\
-         • Place 'digdug.zip' (MAME Rev 2 ROM set) in the same folder as digdug.exe, OR\n\
-         • Extract the ROM files into 'roms/extracted/' next to digdug.exe.",
-        err
+/// Asks for the ROMs, where there is a way to; otherwise says what to do.
+#[cfg(windows)]
+fn missing_roms(err: &str) -> DigDugRoms {
+    eprintln!("\n[ERROR] {err}");
+    // Must come before any window, so the game's own isn't rescaled.
+    monitor_size();
+    rom_prompt::ask().unwrap_or_else(|| std::process::exit(1))
+}
+
+#[cfg(not(windows))]
+fn missing_roms(err: &str) -> DigDugRoms {
+    eprintln!(
+        "\n[ERROR] {err}\n\nHow to fix:\n\
+         • Place 'digdug.zip' (MAME Rev 2 ROM set) in the same folder as digdug, OR\n\
+         • Extract the ROM files into 'roms/extracted/' next to digdug."
     );
-    eprintln!("\n[ERROR] {}", msg);
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-        let title_w: Vec<u16> = "Dig Dug — Missing Arcade ROMs\0".encode_utf16().collect();
-        let body_w: Vec<u16> = format!("{}\0", msg).encode_utf16().collect();
-        MessageBoxW(
-            std::ptr::null_mut(),
-            body_w.as_ptr(),
-            title_w.as_ptr(),
-            MB_ICONERROR | MB_OK,
-        );
-    }
     std::process::exit(1);
 }
 
@@ -398,7 +397,7 @@ fn main() {
     let t0 = Instant::now();
     let initial_roms = match DigDugRoms::load_from_extracted_dir(rom_dir) {
         Ok(r) => r,
-        Err(e) => show_rom_error_and_exit(&e),
+        Err(e) => missing_roms(&e),
     };
     println!("[0a] ROMs loaded in {:?}", t0.elapsed());
 
