@@ -122,6 +122,18 @@ recording, reports actual gameplay coverage, and explains the measured route dri
 
 ---
 
+## iPhone
+
+`bash ios/build.sh` on a Mac makes `target/ios/DigDug.ipa`, unsigned, for sideloading; the
+"iPhone app" workflow builds the same file on GitHub. It has no ROMs: the app asks for your
+`digdug.zip` when it first starts. Drag on the left to move, touch the right to pump, or connect a
+controller. A texture pack goes in a `texture_pack` folder in the app's folder in Files.
+
+The simulator's software renderer drops some triangles that reach past the screen's edge, so gaps
+in `ios/simulator-test.sh` pictures are not the game's doing.
+
+---
+
 ## Architecture & Source Layout
 
 | File | Description |

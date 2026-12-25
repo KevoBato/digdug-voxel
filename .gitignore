@@ -23,3 +23,6 @@ screenshots/
 
 # Settings the in-game menu saves
 /digdug-settings.txt
+
+# iPhone apps, which may have ROMs added
+/ipa/

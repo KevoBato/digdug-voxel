@@ -37,7 +37,7 @@ fn a_game_can_be_played_by_touch() {
         let mut synth = game.synth();
         let idle = Input { insets, ..Input::default() };
         let press = |buttons| Input { pad: pad::PadState { buttons, ..Default::default() }, ..idle };
-        let mut shot = |game: &mut Game, gpu: &mut Gpu, what: &str| {
+        let shot = |game: &mut Game, gpu: &mut Gpu, what: &str| {
             game.draw(gpu);
             let picture = gpu.read_back(size.0, size.1);
             gpu.present();
