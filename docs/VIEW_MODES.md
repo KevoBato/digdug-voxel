@@ -146,3 +146,28 @@ modelled by hand after their arcade pictures at one cube per pixel
 burst and flatten. The eyes that drift through the dirt always face you. V
 switches to the flat arcade pictures and back. Fire, prizes and scores are
 still flat.
+
+## Menu and controllers
+
+Esc, or Back on a controller, opens a menu over any view and pauses the game.
+It changes the view, picture, sound, lives, difficulty and controls. Changes
+are kept in `digdug-settings.txt`, in the folder the game runs in
+(`--settings FILE` uses another). Command-line options win over it. Lives and
+difficulty are the cabinet's own switches, so they count from the next new
+game started from the menu, or with Start on a controller.
+
+| Controller | Does |
+|---|---|
+| D-pad or left stick | Move |
+| A, X or right trigger | Pump |
+| LB / RB | Previous / next view |
+| Right stick up / down | Zoom |
+| Right stick left / right | Turn the voxel camera |
+| Click right stick | Change the voxel camera |
+| Y | Small map |
+| Start | Begin a game (coin included), or pause |
+| Back | Menu |
+
+Buttons are named as on an Xbox controller; PlayStation and Nintendo ones
+match by position. Quit from the menu: Esc no longer closes the game. F11
+switches full screen.

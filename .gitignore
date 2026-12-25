@@ -20,3 +20,6 @@ __pycache__/
 /mame_ref/
 /tools/mame/out/
 screenshots/
+
+# Settings the in-game menu saves
+/digdug-settings.txt

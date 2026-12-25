@@ -1380,6 +1380,17 @@ impl ModeRenderer {
         self.chase_zoom.set(level);
     }
 
+    /// Eases the follow and third-person zoom toward these levels.
+    pub fn aim_zoom(&mut self, follow: f32, chase: f32) {
+        self.follow_zoom.target = follow.clamp(Zoom::MIN, Zoom::MAX);
+        self.chase_zoom.target = chase.clamp(Zoom::MIN, Zoom::MAX);
+    }
+
+    /// The follow and third-person zoom levels being eased toward.
+    pub fn zoom_aims(&self) -> (f32, f32) {
+        (self.follow_zoom.target, self.chase_zoom.target)
+    }
+
     /// Largest frame the 3D views draw; bigger windows are stretched.
     pub fn set_max_size(&mut self, width: usize, height: usize) {
         self.max_size = (width.max(320), height.max(180));

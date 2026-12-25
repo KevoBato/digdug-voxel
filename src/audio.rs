@@ -28,6 +28,9 @@ struct SharedWsgState {
     last_regs: [u8; 32],
     wavetable: [[u8; 32]; 8],
     active: bool,
+    /// Loudness from 0 to 10.
+    volume: i32,
+    paused: bool,
 }
 
 pub struct NamcoWsgAudio {
@@ -45,6 +48,8 @@ impl NamcoWsgAudio {
             last_regs: [0u8; 32],
             wavetable: [[8u8; 32]; 8],
             active: false,
+            volume: 10,
+            paused: false,
         }));
         let running = Arc::new(AtomicBool::new(true));
 
@@ -105,17 +110,18 @@ impl NamcoWsgAudio {
                     continue;
                 }
 
-                let (sound_regs, wavetable, active) = {
+                let (sound_regs, wavetable, volume) = {
                     if let Ok(mut guard) = state_clone.lock() {
                         let regs = guard.tick_queue.pop_front().unwrap_or(guard.last_regs);
-                        (regs, guard.wavetable, guard.active)
+                        let silent = guard.paused || !guard.active;
+                        (regs, guard.wavetable, if silent { 0 } else { guard.volume })
                     } else {
-                        ([0u8; 32], [[8u8; 32]; 8], false)
+                        ([0u8; 32], [[8u8; 32]; 8], 0)
                     }
                 };
 
                 let buf = &mut buffers[current_buf];
-                if !active {
+                if volume == 0 {
                     buf.fill(0);
                 } else {
                     let waves: [usize; 3] = [
@@ -162,7 +168,7 @@ impl NamcoWsgAudio {
                                 mix += wave_sample * vols[ch];
                             }
                         }
-                        *sample_out = (mix * 45).clamp(-32767, 32767) as i16;
+                        *sample_out = (mix * 45 * volume / 10).clamp(-32767, 32767) as i16;
                     }
                 }
 
@@ -185,6 +191,14 @@ impl NamcoWsgAudio {
         }
 
         Self { state, running }
+    }
+
+    /// Sets the loudness, from 0 to 10, and whether to be silent for now.
+    pub fn set_volume(&mut self, volume: u32, paused: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.volume = volume.min(10) as i32;
+            guard.paused = paused;
+        }
     }
 
     #[inline(always)]

@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use digdug_re::audio::NamcoWsgAudio;
-use digdug_re::display::{monitor_size, DisplayOptions, WidePresenter};
+use digdug_re::display::{monitor_size, set_fullscreen, DisplayOptions, WidePresenter};
 use digdug_re::frame_clock::{FpsMeter, FrameCap, FrameClock};
 use digdug_re::gpu::Gpu;
 use digdug_re::hardware::{
@@ -10,11 +10,15 @@ use digdug_re::hardware::{
     INPUT_START2, INPUT_UP,
 };
 use digdug_re::hd3d::Hd3d;
+use digdug_re::menu::{self, Action, Menu, Presses, Starter};
 use digdug_re::modes::{
-    counter_overlays, draw_counter, ModeRenderer, Motion, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W,
+    counter_overlays, draw_counter, paint_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode,
+    VoxelCamera, VIEW3D_H, VIEW3D_W,
 };
+use digdug_re::pad::{self, PadState, Pads};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
+use digdug_re::settings::{self, Settings};
 use digdug_re::texture_pack::TexturePack;
 use digdug_re::video::{
     render_arcade_frame, render_workbench_window, save_png, ARCADE_HEIGHT, ARCADE_WIDTH,
@@ -28,7 +32,10 @@ const COUNTER_RGB: u32 = 0x60FF60;
 // `--3d-4k` lets the 3D views draw up to 3840x2160 with `--cpu` (they stop at
 // 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel characters  [F10] FPS";
+    "[Esc] Menu  [F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel characters  [F10] FPS  [F11] Full screen";
+
+/// Draws the open menu for a picture of the given size.
+type MenuPainter<'a> = &'a dyn Fn(usize, usize) -> Vec<Overlay>;
 
 fn window_title(renderer: &ModeRenderer) -> String {
     let extra = match renderer.mode {
@@ -224,6 +231,7 @@ fn show_frame(
     counter: Option<&str>,
     show_telemetry: bool,
     fresh: bool,
+    menu: Option<MenuPainter>,
 ) {
     if let Some(gpu) = gpu.as_deref_mut().filter(|_| !fresh && !renderer.mode.is_3d()) {
         // The 2D views only change on game ticks: show the same one again.
@@ -245,6 +253,7 @@ fn show_frame(
             None,
             show_telemetry,
             counter,
+            menu,
         ),
         ViewMode::Widescreen => present(
             window,
@@ -255,6 +264,7 @@ fn show_frame(
             Some(wide),
             false,
             counter,
+            menu,
         ),
         ViewMode::Voxel | ViewMode::FirstPerson | ViewMode::ThirdPerson => {
             // Draw at the window's own size so 3D stays sharp.
@@ -267,6 +277,9 @@ fn show_frame(
                 if let Some(text) = counter {
                     let (x, y, k) = counter_at(fh);
                     counter_overlays(&mut plan.overlays, text, x, y, k, COUNTER_RGB);
+                }
+                if let Some(paint) = menu {
+                    plan.overlays.extend(paint(fw, fh));
                 }
                 gpu.draw_3d(terrain, &plan, &arcade_fb[..]);
                 gpu.present();
@@ -285,6 +298,9 @@ fn show_frame(
             if let Some(text) = counter {
                 let (x, y, k) = counter_at(h);
                 draw_counter(mode_fb, w, h, text, x, y, k, COUNTER_RGB);
+            }
+            if let Some(paint) = menu {
+                paint_overlays(&paint(w, h), mode_fb, w, h, &[]);
             }
             show_picture(window, None, mode_fb, w, h);
         }
@@ -324,26 +340,78 @@ fn present(
     wide: Option<&mut WidePresenter>,
     show_telemetry: bool,
     counter: Option<&str>,
+    menu: Option<MenuPainter>,
 ) {
     if let Some(wide) = wide {
         // Follows resizing. A minimized window reports no size.
         let (w, h) = window.get_size();
         let (w, h) = (w.max(ARCADE_WIDTH), h.max(ARCADE_HEIGHT));
         let frame = wide.present(machine, arcade_fb, w, h);
-        match counter {
-            Some(text) => {
-                let mut copy = frame.to_vec();
-                draw_counter(&mut copy, w, h, text, 8, 8, (h / 270).max(2), COUNTER_RGB);
-                show_picture(window, gpu, &copy, w, h)
-            }
-            None => show_picture(window, gpu, frame, w, h),
+        if counter.is_none() && menu.is_none() {
+            return show_picture(window, gpu, frame, w, h);
         }
+        let mut copy = frame.to_vec();
+        if let Some(text) = counter {
+            draw_counter(&mut copy, w, h, text, 8, 8, (h / 270).max(2), COUNTER_RGB);
+        }
+        if let Some(paint) = menu {
+            paint_overlays(&paint(w, h), &mut copy, w, h, &[]);
+        }
+        show_picture(window, gpu, &copy, w, h);
     } else {
         let fb_w = render_workbench_window(machine, arcade_fb, window_fb, show_telemetry);
         if let Some(text) = counter {
             draw_counter(window_fb, fb_w, WINDOW_HEIGHT, text, 8, 40, 3, COUNTER_RGB);
         }
+        if let Some(paint) = menu {
+            paint_overlays(&paint(fb_w, WINDOW_HEIGHT), window_fb, fb_w, WINDOW_HEIGHT, &[]);
+        }
         show_picture(window, gpu, window_fb, fb_w, WINDOW_HEIGHT);
+    }
+}
+
+/// The menu keys held on the keyboard and controller.
+fn menu_keys(window: &Window, pad: &PadState, way: u32) -> u32 {
+    let mut held = 0;
+    for (keys, bit) in [
+        ([Key::Up, Key::W], menu::UP),
+        ([Key::Down, Key::S], menu::DOWN),
+        ([Key::Left, Key::A], menu::LEFT),
+        ([Key::Right, Key::D], menu::RIGHT),
+        ([Key::Enter, Key::Space], menu::CHOOSE),
+        ([Key::Backspace, Key::Backspace], menu::BACK),
+        ([Key::Escape, Key::Escape], menu::ESCAPE),
+    ] {
+        if keys.iter().any(|k| window.is_key_down(*k)) {
+            held |= bit;
+        }
+    }
+    for (button, bit) in [(pad::A, menu::CHOOSE), (pad::B, menu::BACK), (pad::BACK, menu::TOGGLE)] {
+        if pad.held(button) {
+            held |= bit;
+        }
+    }
+    held | match way {
+        pad::UP => menu::UP,
+        pad::DOWN => menu::DOWN,
+        pad::LEFT => menu::LEFT,
+        pad::RIGHT => menu::RIGHT,
+        _ => 0,
+    }
+}
+
+/// True while someone is playing, rather than the title or its demo.
+fn playing(machine: &DigDugMachine) -> bool {
+    machine.bus.shared_ram[0x400] & 0x40 != 0
+}
+
+/// Sets the cabinet's switches as chosen. The game reads them only when it
+/// powers up, so it restarts if they changed or a game must end.
+fn set_switches(machine: &mut DigDugMachine, settings: &Settings, restart: bool) {
+    let switches = settings.switches(machine.bus.dip_switches);
+    if restart || switches != machine.bus.dip_switches {
+        machine.bus.dip_switches = switches;
+        machine.warm_reset();
     }
 }
 
@@ -353,7 +421,7 @@ fn main() {
     if let Some(code) = tool.or_else(|| digdug_re::texture_pack::run_from_args(&args[1..])) {
         std::process::exit(code);
     }
-    let display = DisplayOptions::parse(&args[1..]).unwrap_or_else(|message| {
+    let mut display = DisplayOptions::parse(&args[1..]).unwrap_or_else(|message| {
         eprintln!("digdug: {message}");
         std::process::exit(64);
     });
@@ -378,12 +446,20 @@ fn main() {
         return;
     }
 
+    // Saved settings first; the command line wins over them.
+    let settings_file = args.iter().position(|a| a == "--settings").and_then(|i| args.get(i + 1));
+    let settings_file = settings_file.map_or(Path::new(settings::FILE), Path::new);
+    let mut settings = Settings::load(settings_file);
     // --fullscreen or --window-size start in the widescreen view, as before.
-    let mut mode = if display.widescreen() {
-        ViewMode::Widescreen
-    } else {
-        ViewMode::Classic
-    };
+    if display.widescreen() {
+        settings.view = ViewMode::Widescreen;
+    }
+    if display.window_size.is_none() {
+        display.fullscreen |= settings.fullscreen;
+    }
+    settings.fullscreen = display.fullscreen;
+    settings.show_fps |= args.iter().any(|a| a == "--show-fps");
+    let mut mode = settings.view;
     if let Some(i) = args.iter().position(|a| a == "--mode") {
         match args.get(i + 1).and_then(|m| ViewMode::parse(m)) {
             Some(m) => mode = m,
@@ -398,6 +474,14 @@ fn main() {
         eprintln!("digdug: {message}");
         std::process::exit(64);
     });
+
+    settings.view = mode;
+    if args.iter().any(|a| a == "--fps") {
+        settings.fps = match frame_cap {
+            FrameCap::Unlimited => 0,
+            FrameCap::Fps(fps) => fps.round() as u32,
+        };
+    }
 
     // Optional automated headless verification mode (`cargo run --release --bin digdug -- --headless-test`)
     if args.iter().any(|a| a == "--headless-test") {
@@ -528,8 +612,9 @@ fn main() {
     }
 
     // Widescreen modes draw at the window's own size instead of the 720x912 cabinet view.
+    let monitor = monitor_size();
     let (window_w, window_h) = if display.fullscreen {
-        monitor_size()
+        monitor
     } else {
         display.window_size.unwrap_or(if mode == ViewMode::Classic {
             (ARCADE_WINDOW_WIDTH, WINDOW_HEIGHT)
@@ -542,6 +627,8 @@ fn main() {
         std::process::exit(64);
     });
     let mut renderer = ModeRenderer::new(mode);
+    settings.apply(&mut renderer);
+    set_switches(&mut machine, &settings, false);
     let mut scene = Scene::new();
     let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];
     let mut relative = RelativeControls::default();
@@ -652,6 +739,7 @@ fn main() {
         None,
         show_telemetry,
         true,
+        None,
     );
 
     #[cfg(windows)]
@@ -678,112 +766,167 @@ fn main() {
     let mut audio = NamcoWsgAudio::new();
     let test_window_frames = args.iter().any(|a| a == "--test-window");
     let mut loop_frames = 0u32;
-    let mut clock = FrameClock::new(frame_cap, Instant::now());
+    let mut clock = FrameClock::new(settings.frame_cap(), Instant::now());
     let mut meter = FpsMeter::new(Instant::now());
-    let mut show_fps = args.iter().any(|a| a == "--show-fps");
     let mut counter_text = String::new();
     let mut prev_motion: Option<Motion> = None;
     let mut last_frame = Instant::now();
+    let pads = Pads::new();
+    let mut last_pad = PadState::default();
+    let mut way = 0;
+    let mut menu = Menu::default();
+    let mut presses = Presses::default();
+    let mut starter: Option<Starter> = None;
+    // Keys that closed the menu must be let go before they reach the game.
+    let mut wait_for_release = false;
+    let mut saved = settings.clone();
+    let mut windowed = None;
+    let mut last_size = window.get_size();
 
     println!(
         "[3/3] ({:?}) Dig Dug Running! (Controls: [5/C] Coin, [1/Enter] Start 1P, [2] Start 2P, [Arrows/WASD] Move, [Space/Z] Pump, [Tab] Telemetry, [R] Reset)",
         t0.elapsed()
     );
 
-    while window.is_open() && !window.is_key_down(Key::Escape) {
+    while window.is_open() {
         let frame_start = Instant::now();
         let frame_dt = frame_start
             .saturating_duration_since(last_frame)
             .as_secs_f32();
         last_frame = frame_start;
-        if window.is_key_pressed(Key::F10, KeyRepeat::No) {
-            show_fps = !show_fps;
-            if !show_fps {
-                window.set_title(&window_title(&renderer));
+        // Controllers report to every program, so listen only when in front.
+        let pad = if window.is_active() { pads.state() } else { PadState::default() };
+        let pad_pressed = |button: u32| pad.held(button) && !last_pad.held(button);
+        way = pad.direction(way, settings.dead_zone as f32 / 100.0);
+        let before = settings.clone();
+        let was_open = menu.is_open();
+        let in_game = playing(&machine);
+
+        let mut pressed = presses.of(menu_keys(&window, &pad, way), frame_dt);
+        if pad_pressed(pad::START) {
+            if was_open || in_game {
+                pressed |= menu::TOGGLE;
+            } else if starter.is_none() {
+                set_switches(&mut machine, &settings, false);
+                starter = Some(Starter::new(1));
+            }
+        }
+        // Pause if the controller is unplugged or its battery dies.
+        let lost = last_pad.kind.is_some() && pads.state().kind.is_none();
+        if lost && in_game && !was_open {
+            menu.open();
+        }
+        match menu.press(pressed, &mut settings, in_game) {
+            Some(Action::NewGame(players)) => {
+                set_switches(&mut machine, &settings, in_game);
+                prev_motion = None;
+                starter = Some(Starter::new(players));
+            }
+            Some(Action::Quit) => break,
+            None => {}
+        }
+        if was_open && !menu.is_open() {
+            wait_for_release = true;
+            if !in_game && starter.is_none() {
+                set_switches(&mut machine, &settings, false);
+            }
+            if settings != saved {
+                settings.save(settings_file);
+                saved = settings.clone();
             }
         }
 
-        // View modes
-        let before = (
-            renderer.mode,
-            renderer.voxel_camera,
-            renderer.relative_controls,
-        );
-        for (key, m) in [
-            (Key::F1, ViewMode::Classic),
-            (Key::F2, ViewMode::Widescreen),
-            (Key::F3, ViewMode::Voxel),
-            (Key::F4, ViewMode::FirstPerson),
-            (Key::F6, ViewMode::ThirdPerson),
-        ] {
-            if window.is_key_pressed(key, KeyRepeat::No) {
-                renderer.mode = m;
+        if window.is_key_pressed(Key::F10, KeyRepeat::No) {
+            settings.show_fps = !settings.show_fps;
+        }
+        if window.is_key_pressed(Key::F11, KeyRepeat::No) {
+            settings.fullscreen = !settings.fullscreen;
+        }
+        if !was_open && !menu.is_open() {
+            // View modes
+            for (key, m) in [
+                (Key::F1, ViewMode::Classic),
+                (Key::F2, ViewMode::Widescreen),
+                (Key::F3, ViewMode::Voxel),
+                (Key::F4, ViewMode::FirstPerson),
+                (Key::F6, ViewMode::ThirdPerson),
+            ] {
+                if window.is_key_pressed(key, KeyRepeat::No) {
+                    settings.view = m;
+                }
+            }
+            for (button, by) in [(pad::LB, -1), (pad::RB, 1)] {
+                if pad_pressed(button) {
+                    settings.view = menu::next_view(settings.view, by);
+                }
+            }
+            if window.is_key_pressed(Key::F5, KeyRepeat::No)
+                || (pad_pressed(pad::R3) && settings.view == ViewMode::Voxel)
+            {
+                settings.camera = match settings.camera {
+                    VoxelCamera::Overview => VoxelCamera::Follow,
+                    VoxelCamera::Follow => VoxelCamera::Overview,
+                };
+            }
+            // Zoom: the wheel moves in steps, held keys and the stick glide.
+            let held = |keys: [Key; 3]| keys.iter().any(|k| window.is_key_down(*k));
+            let past_rest = |v: f32| if v.abs() > 0.3 { v } else { 0.0 };
+            let mut zoom = 1.0f32;
+            if let Some((_, notches)) = window.get_scroll_wheel() {
+                zoom *= 1.15f32.powf(-(notches / 12.0).clamp(-4.0, 4.0));
+            }
+            // About 4.4 times per second held, whatever the frame rate.
+            let glide = 4.4f32.powf(frame_dt.min(0.1));
+            if held([Key::Minus, Key::NumPadMinus, Key::PageDown]) {
+                zoom *= glide;
+            }
+            if held([Key::Equal, Key::NumPadPlus, Key::PageUp]) {
+                zoom /= glide;
+            }
+            zoom *= glide.powf(-past_rest(pad.right.1));
+            if zoom != 1.0 {
+                settings.zoom_by(zoom, &mut renderer);
+            }
+            if window.is_key_pressed(Key::M, KeyRepeat::No) || pad_pressed(pad::Y) {
+                settings.map = !settings.map;
+            }
+            if window.is_key_pressed(Key::V, KeyRepeat::No) {
+                settings.figures = !settings.figures;
+            }
+            if window.is_key_pressed(Key::T, KeyRepeat::No) {
+                settings.turn_controls = !settings.turn_controls;
+            }
+            if settings.view == ViewMode::Voxel {
+                // About 1.8 radians a second, whatever the frame rate.
+                let keys = f32::from(window.is_key_down(Key::E)) - f32::from(window.is_key_down(Key::Q));
+                renderer.orbit_yaw += 1.8 * frame_dt.min(0.1) * (keys + past_rest(pad.right.0));
             }
         }
-        if window.is_key_pressed(Key::F5, KeyRepeat::No) {
-            renderer.voxel_camera = match renderer.voxel_camera {
-                VoxelCamera::Overview => VoxelCamera::Follow,
-                VoxelCamera::Follow => VoxelCamera::Overview,
-            };
+        if settings.fullscreen != before.fullscreen {
+            set_fullscreen(window.get_window_handle().cast(), settings.fullscreen, &mut windowed);
+            window.set_cursor_visibility(!settings.fullscreen);
         }
-        // Zoom: the wheel moves in steps, held keys glide.
-        let held = |keys: [Key; 3]| keys.iter().any(|k| window.is_key_down(*k));
-        let mut zoom = 1.0f32;
-        if let Some((_, notches)) = window.get_scroll_wheel() {
-            zoom *= 1.15f32.powf(-(notches / 12.0).clamp(-4.0, 4.0));
-        }
-        // About 4.4 times per second held, whatever the frame rate.
-        let glide = 4.4f32.powf(frame_dt.min(0.1));
-        if held([Key::Minus, Key::NumPadMinus, Key::PageDown]) {
-            zoom *= glide;
-        }
-        if held([Key::Equal, Key::NumPadPlus, Key::PageUp]) {
-            zoom /= glide;
-        }
-        if zoom != 1.0 {
-            renderer.zoom_by(zoom);
-        }
-        if window.is_key_pressed(Key::M, KeyRepeat::No) {
-            renderer.show_map = !renderer.show_map;
-        }
-        if window.is_key_pressed(Key::V, KeyRepeat::No) {
-            renderer.voxel_figures = !renderer.voxel_figures;
-        }
-        if window.is_key_pressed(Key::T, KeyRepeat::No) {
-            renderer.relative_controls = !renderer.relative_controls;
-        }
-        if renderer.mode == ViewMode::Voxel {
-            // About 1.8 radians a second, whatever the frame rate.
-            let turn = 1.8 * frame_dt.min(0.1);
-            if window.is_key_down(Key::Q) {
-                renderer.orbit_yaw -= turn;
-            }
-            if window.is_key_down(Key::E) {
-                renderer.orbit_yaw += turn;
-            }
-        }
-        if before
-            != (
-                renderer.mode,
-                renderer.voxel_camera,
-                renderer.relative_controls,
-            )
-        {
+        clock.set_cap(settings.frame_cap());
+        audio.set_volume(settings.volume, menu.is_open());
+        settings.apply(&mut renderer);
+        if before != settings {
             window.set_title(&window_title(&renderer));
+        }
+        if before.view != settings.view {
             if renderer.mode != ViewMode::Classic {
                 show_telemetry = false;
             }
             // Entering a 3D view: start from the current tick, no easing.
-            if renderer.mode != before.0
-                && renderer.mode.is_3d()
-            {
+            if renderer.mode.is_3d() {
                 refresh_scene(&mut scene, &machine, hd3d.as_mut());
                 prev_motion = None;
             }
         }
 
         // Toggle Live Rust Telemetry drawer on [Tab] (classic view only)
-        if renderer.mode == ViewMode::Classic && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+        if renderer.mode == ViewMode::Classic
+            && !settings.fullscreen
+            && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
             show_telemetry = !show_telemetry;
             #[cfg(windows)]
             unsafe {
@@ -831,53 +974,67 @@ fn main() {
         }
 
         // Warm-reset cabinet on [R] (preserving non-volatile ER2055 EAROM high-score chip)
-        if window.is_key_pressed(Key::R, KeyRepeat::No) {
+        if !menu.is_open() && window.is_key_pressed(Key::R, KeyRepeat::No) {
             machine.warm_reset();
         }
 
         // Arcade cabinet inputs (4-way priority on joystick)
         let mut buttons = 0u8;
         let fp_turns = renderer.mode.turns_with_player() && renderer.relative_controls;
+        let [up, down, left, right] = [
+            (Key::Up, Key::W, pad::UP),
+            (Key::Down, Key::S, pad::DOWN),
+            (Key::Left, Key::A, pad::LEFT),
+            (Key::Right, Key::D, pad::RIGHT),
+        ]
+        .map(|(arrow, letter, side)| match way {
+            0 => window.is_key_down(arrow) || window.is_key_down(letter),
+            _ => way == side,
+        });
         if let (true, Some(player)) = (fp_turns, scene.player) {
             // First- and third-person: up/down = forward/back, left/right = turn.
-            buttons |= relative.map(
-                player.facing,
-                window.is_key_down(Key::Up) || window.is_key_down(Key::W),
-                window.is_key_down(Key::Down) || window.is_key_down(Key::S),
-                window.is_key_down(Key::Left) || window.is_key_down(Key::A),
-                window.is_key_down(Key::Right) || window.is_key_down(Key::D),
-            );
-        } else if window.is_key_down(Key::Up) || window.is_key_down(Key::W) {
+            buttons |= relative.map(player.facing, up, down, left, right);
+        } else if up {
             buttons |= INPUT_UP;
-        } else if window.is_key_down(Key::Down) || window.is_key_down(Key::S) {
+        } else if down {
             buttons |= INPUT_DOWN;
-        } else if window.is_key_down(Key::Left) || window.is_key_down(Key::A) {
+        } else if left {
             buttons |= INPUT_LEFT;
-        } else if window.is_key_down(Key::Right) || window.is_key_down(Key::D) {
+        } else if right {
             buttons |= INPUT_RIGHT;
         }
 
-        if window.is_key_down(Key::Space)
-            || window.is_key_down(Key::Z)
-            || window.is_key_down(Key::LeftCtrl)
-        {
+        let any = |keys: [Key; 3]| keys.iter().any(|k| window.is_key_down(*k));
+        if any([Key::Space, Key::Z, Key::LeftCtrl]) || pad.held(pad::A | pad::X | pad::RT) {
             buttons |= INPUT_FIRE;
         }
-        if window.is_key_down(Key::Key1) || window.is_key_down(Key::Enter) {
+        if any([Key::Key1, Key::Enter, Key::Enter]) {
             buttons |= INPUT_START1;
         }
         if window.is_key_down(Key::Key2) {
             buttons |= INPUT_START2;
         }
-        if window.is_key_down(Key::Key5) || window.is_key_down(Key::C) {
+        if any([Key::Key5, Key::C, Key::C]) {
             buttons |= INPUT_COIN;
+        }
+        if wait_for_release {
+            wait_for_release = buttons != 0;
+            buttons = 0;
         }
         // Run the game ticks that are due (60 per second, however fast frames
         // are drawn). Audio is fed once per tick, so it stays in step.
-        let ticks = clock.ticks_due(Instant::now());
+        // The open menu pauses the game; its share of time is dropped.
+        let due = clock.ticks_due(Instant::now());
+        let ticks = if menu.is_open() { 0 } else { due };
         let in_3d = renderer.mode.is_3d();
         for _ in 0..ticks {
             machine.bus.buttons = buttons;
+            if let Some(start) = starter.as_mut() {
+                match start.step(machine.bus.namco_credit, playing(&machine)) {
+                    Some(pressing) => machine.bus.buttons = pressing,
+                    None => starter = None,
+                }
+            }
             machine.run_frame();
             audio.push_frame(
                 &machine.bus.sound_regs_tick0,
@@ -900,7 +1057,7 @@ fn main() {
 
         if meter.frame(ticks, Instant::now()) {
             counter_text = format!("{:.0} FPS", meter.fps);
-            if show_fps {
+            if settings.show_fps {
                 window.set_title(&format!(
                     "{}  -  {:.0} fps, game {:.0} ticks/s",
                     window_title(&renderer),
@@ -909,7 +1066,12 @@ fn main() {
                 ));
             }
         }
-        let fresh = ticks > 0 || renderer.mode != before.0;
+        let size = window.get_size();
+        let menu_changed = pressed != 0 || was_open != menu.is_open() || pad.kind != last_pad.kind;
+        let fresh = ticks > 0 || before != settings || menu_changed || size != last_size;
+        (last_size, last_pad) = (size, pad);
+        let letters = &machine.bus.roms.chars_decoded;
+        let paint = |w: usize, h: usize| menu.draw(&settings, pad.kind.map(|k| k.label()), letters, w, h);
         show_frame(
             &mut window,
             gpu.as_mut(),
@@ -921,11 +1083,12 @@ fn main() {
             &scene,
             &mut mode_fb,
             prev_motion.as_ref(),
-            clock.alpha(),
+            if menu.is_open() { 1.0 } else { clock.alpha() },
             frame_dt,
-            show_fps.then_some(counter_text.as_str()),
+            settings.show_fps.then_some(counter_text.as_str()),
             show_telemetry,
             fresh,
+            menu.is_open().then_some(&paint),
         );
         clock.wait_for_next_frame();
 
@@ -939,5 +1102,8 @@ fn main() {
             );
             break;
         }
+    }
+    if settings != saved && !test_window_frames {
+        settings.save(settings_file);
     }
 }

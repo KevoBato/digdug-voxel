@@ -219,6 +219,57 @@ pub fn monitor_size() -> (usize, usize) {
     (1920, 1080)
 }
 
+/// A window's look and place before it filled the screen.
+#[derive(Clone, Copy, Debug)]
+pub struct Windowed {
+    style: isize,
+    rect: [i32; 4],
+}
+
+/// Makes the window fill its monitor, or puts it back in a frame where it
+/// was before (`saved`), or in the middle if it never had one.
+#[cfg(windows)]
+pub fn set_fullscreen(window: *mut std::ffi::c_void, on: bool, saved: &mut Option<Windowed>) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOZORDER,
+        SWP_SHOWWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: `window` is this program's own open window, on this thread.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let m = info.rcMonitor;
+        let screen = [m.left, m.top, m.right, m.bottom];
+        let (style, [x0, y0, x1, y1]) = if on {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(window, &mut r);
+            let rect = [r.left, r.top, r.right, r.bottom];
+            *saved = Some(Windowed { style: GetWindowLongPtrW(window, GWL_STYLE), rect });
+            ((WS_POPUP | WS_VISIBLE) as isize, screen)
+        } else {
+            let (w, h) = ((screen[2] - screen[0]) * 2 / 3, (screen[3] - screen[1]) * 2 / 3);
+            let (x, y) = (screen[0] + w / 4, screen[1] + h / 4);
+            let middle = Windowed { style: (WS_OVERLAPPEDWINDOW | WS_VISIBLE) as isize, rect: [x, y, x + w, y + h] };
+            let back = saved.take().unwrap_or(middle);
+            (back.style, back.rect)
+        };
+        SetWindowLongPtrW(window, GWL_STYLE, style);
+        let flags = SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+        SetWindowPos(window, std::ptr::null_mut(), x0, y0, x1 - x0, y1 - y0, flags);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_fullscreen(_: *mut std::ffi::c_void, _: bool, _: &mut Option<Windowed>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

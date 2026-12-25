@@ -49,6 +49,10 @@ impl FrameClock {
         Self { tick: Duration::from_secs_f64(1.0 / TICK_HZ), acc: Duration::ZERO, last: now, cap, next_frame: now }
     }
 
+    pub fn set_cap(&mut self, cap: FrameCap) {
+        self.cap = cap;
+    }
+
     pub fn tick_seconds(&self) -> f32 {
         self.tick.as_secs_f32()
     }
