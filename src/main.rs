@@ -9,7 +9,7 @@ use digdug_re::hardware::{
     DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
     INPUT_START2, INPUT_UP,
 };
-use digdug_re::hd3d::Hd3d;
+use digdug_re::hd3d::{refresh_scene, Hd3d};
 use digdug_re::menu::{self, Action, Menu, Presses, Starter};
 use digdug_re::modes::{
     counter_overlays, draw_counter, paint_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode,
@@ -18,7 +18,7 @@ use digdug_re::modes::{
 use digdug_re::pad::{self, PadState, Pads};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
-use digdug_re::settings::{self, Settings};
+use digdug_re::settings::{self, playing, set_switches, Settings};
 use digdug_re::texture_pack::TexturePack;
 use digdug_re::video::{
     render_arcade_frame, render_workbench_window, save_png, ARCADE_HEIGHT, ARCADE_WIDTH,
@@ -154,23 +154,6 @@ fn open_hd3d(display: &DisplayOptions) -> Option<Hd3d> {
             eprintln!("digdug: {e}");
             None
         }
-    }
-}
-
-/// Updates the 3D scene from the machine after a game tick.
-fn refresh_scene(scene: &mut Scene, machine: &DigDugMachine, hd3d: Option<&mut Hd3d>) {
-    scene.update(
-        &machine.bus.shared_ram,
-        machine.bus.video_latch,
-        &machine.bus.roms,
-    );
-    if let Some(hd) = hd3d {
-        hd.apply(
-            scene,
-            &machine.bus.shared_ram,
-            machine.bus.video_latch,
-            &machine.bus.roms,
-        );
     }
 }
 
@@ -397,21 +380,6 @@ fn menu_keys(window: &Window, pad: &PadState, way: u32) -> u32 {
         pad::LEFT => menu::LEFT,
         pad::RIGHT => menu::RIGHT,
         _ => 0,
-    }
-}
-
-/// True while someone is playing, rather than the title or its demo.
-fn playing(machine: &DigDugMachine) -> bool {
-    machine.bus.shared_ram[0x400] & 0x40 != 0
-}
-
-/// Sets the cabinet's switches as chosen. The game reads them only when it
-/// powers up, so it restarts if they changed or a game must end.
-fn set_switches(machine: &mut DigDugMachine, settings: &Settings, restart: bool) {
-    let switches = settings.switches(machine.bus.dip_switches);
-    if restart || switches != machine.bus.dip_switches {
-        machine.bus.dip_switches = switches;
-        machine.warm_reset();
     }
 }
 

@@ -40,6 +40,62 @@ pub struct DigDugRoms {
     pub sprites_decoded: Vec<[[u8; 16]; 16]>,
 }
 
+/// Every file of the set, with its size.
+const CHIPS: [(&str, usize); 18] = [
+    ("dd1a.1", 0x1000), ("dd1a.2", 0x1000), ("dd1a.3", 0x1000), ("dd1a.4", 0x1000), ("dd1a.5", 0x1000),
+    ("dd1a.6", 0x1000), ("dd1.7", 0x1000), ("dd1.9", 0x0800), ("dd1.10b", 0x1000), ("dd1.11", 0x1000),
+    ("dd1.12", 0x1000), ("dd1.13", 0x1000), ("dd1.14", 0x1000), ("dd1.15", 0x1000), ("136007.110", 256),
+    ("136007.111", 256), ("136007.112", 256), ("136007.113", 32),
+];
+
+/// Reads the ROM files out of a `digdug.zip` and writes them to `folder`,
+/// where phones have no `tar` to do it. Nothing is written unless all are there.
+pub fn install_zip(zip: &[u8], folder: &Path) -> Result<(), String> {
+    let number = |at: usize, n: usize| -> Result<usize, String> {
+        let bytes = zip.get(at..at + n).ok_or("The zip file is damaged.")?;
+        Ok(bytes.iter().rev().fold(0, |v, b| v << 8 | usize::from(*b)))
+    };
+    // The list of files is found from a record at the very end.
+    let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06").ok_or("This is not a zip file.")?;
+    let (count, mut at) = (number(end + 10, 2)?, number(end + 16, 4)?);
+    let mut chips = Vec::new();
+    for _ in 0..count {
+        if number(at, 4)? != 0x0201_4B50 {
+            return Err("The zip file is damaged.".into());
+        }
+        let (method, packed, size) = (number(at + 10, 2)?, number(at + 20, 4)?, number(at + 24, 4)?);
+        let (name, extra, note) = (number(at + 28, 2)?, number(at + 30, 2)?, number(at + 32, 2)?);
+        let local = number(at + 42, 4)?;
+        let path = String::from_utf8_lossy(zip.get(at + 46..at + 46 + name).ok_or("The zip file is damaged.")?)
+            .to_ascii_lowercase();
+        at += 46 + name + extra + note;
+        let Some(&(chip, want)) = CHIPS.iter().find(|c| path.rsplit('/').next() == Some(c.0)) else { continue };
+        if size != want {
+            return Err(format!("{chip} has the wrong size. The Rev 2 set is needed."));
+        }
+        let start = local + 30 + number(local + 26, 2)? + number(local + 28, 2)?;
+        let data = zip.get(start..start + packed).ok_or("The zip file is damaged.")?;
+        let data = match method {
+            0 => data.to_vec(),
+            8 => crate::png::inflate(data, size)?,
+            _ => return Err(format!("{chip} is compressed in a way this can't read.")),
+        };
+        if data.len() != size {
+            return Err(format!("{chip} is damaged."));
+        }
+        chips.push((chip, data));
+    }
+    let missing: Vec<_> = CHIPS.iter().map(|c| c.0).filter(|c| !chips.iter().any(|have| have.0 == *c)).collect();
+    if !missing.is_empty() {
+        return Err(format!("The zip has no {}. The Rev 2 set is needed.", missing.join(", ")));
+    }
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    for (chip, data) in chips {
+        fs::write(folder.join(chip), data).map_err(|e| format!("Could not save {chip}: {e}"))?;
+    }
+    Ok(())
+}
+
 impl DigDugRoms {
     /// Locates the ROM directory by checking `base_dir`, `./roms`, `./`, and walking up from
     /// `std::env::current_exe()`. If `digdug.zip` is found next to the executable or in the
@@ -284,5 +340,59 @@ impl DigDugRoms {
             bgtiles_decoded,
             sprites_decoded,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A zip of stored files, with each made-up chip filled with its number.
+    fn zip(chips: &[(&str, usize)]) -> Vec<u8> {
+        let (mut out, mut list) = (Vec::new(), Vec::new());
+        for (i, (name, size)) in chips.iter().enumerate() {
+            let (path, at) = (format!("digdug/{name}"), out.len() as u32);
+            let mut sizes = [0u8; 12];
+            sizes[4..8].copy_from_slice(&(*size as u32).to_le_bytes());
+            sizes[8..].copy_from_slice(&(*size as u32).to_le_bytes());
+            let names = [path.len() as u8, 0, 0, 0];
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&[0; 10]);
+            out.extend_from_slice(&sizes);
+            out.extend_from_slice(&names);
+            out.extend_from_slice(path.as_bytes());
+            out.extend(std::iter::repeat_n(i as u8, *size));
+            list.extend_from_slice(b"PK\x01\x02");
+            list.extend_from_slice(&[0; 12]);
+            list.extend_from_slice(&sizes);
+            list.extend_from_slice(&names);
+            list.extend_from_slice(&[0; 10]);
+            list.extend_from_slice(&at.to_le_bytes());
+            list.extend_from_slice(path.as_bytes());
+        }
+        let (at, n) = (out.len() as u32, chips.len() as u8);
+        out.append(&mut list);
+        out.extend_from_slice(&[b'P', b'K', 5, 6, 0, 0, 0, 0, n, 0, n, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&at.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    #[test]
+    fn a_zip_installs_only_when_complete() {
+        let folder = std::env::temp_dir().join(format!("digdug-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let error = install_zip(&zip(&CHIPS[1..]), &folder).unwrap_err();
+        assert!(error.contains("dd1a.1") && !folder.exists(), "{error}");
+        assert!(install_zip(b"not a zip", &folder).is_err());
+        let whole = zip(&CHIPS);
+        for cut in [10, 100, whole.len() / 2] {
+            assert!(install_zip(&whole[cut..], &folder).is_err());
+        }
+        install_zip(&whole, &folder).unwrap();
+        for (i, (chip, size)) in CHIPS.iter().enumerate() {
+            assert_eq!(fs::read(folder.join(chip)).unwrap(), vec![i as u8; *size]);
+        }
+        let _ = fs::remove_dir_all(&folder);
     }
 }

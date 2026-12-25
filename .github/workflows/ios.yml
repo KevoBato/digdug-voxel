@@ -1,0 +1,34 @@
+name: iPhone app
+
+on:
+  push:
+    branches: [ios]
+    paths: ["src/**", "ios/**", "Cargo.*", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Build the app
+        run: xcodebuild -version && bash ios/build.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DigDug-ipa
+          path: target/ios/DigDug.ipa
+          if-no-files-found: error
+      - name: Draw a made-up level in the simulator (no arcade ROMs)
+        run: bash ios/simulator-test.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: simulator-pictures
+          path: target/ios/shots

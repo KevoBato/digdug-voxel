@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::frame_clock::FrameCap;
+use crate::hardware::DigDugMachine;
 use crate::modes::{ModeRenderer, ViewMode, VoxelCamera, Zoom};
 
 pub const FILE: &str = "digdug-settings.txt";
@@ -177,6 +178,21 @@ impl Settings {
     /// The cabinet's switches with these lives and difficulty.
     pub fn switches(&self, [a, b]: [u8; 2]) -> [u8; 2] {
         [a & 0x3F | LIVES[self.lives].1, b & !0x03 | DIFFICULTIES[self.difficulty].1]
+    }
+}
+
+/// True while someone is playing, rather than the title or its demo.
+pub fn playing(machine: &DigDugMachine) -> bool {
+    machine.bus.shared_ram[0x400] & 0x40 != 0
+}
+
+/// Sets the cabinet's switches as chosen. The game reads them only when it
+/// powers up, so it restarts if they changed or a game must end.
+pub fn set_switches(machine: &mut DigDugMachine, settings: &Settings, restart: bool) {
+    let switches = settings.switches(machine.bus.dip_switches);
+    if restart || switches != machine.bus.dip_switches {
+        machine.bus.dip_switches = switches;
+        machine.warm_reset();
     }
 }
 

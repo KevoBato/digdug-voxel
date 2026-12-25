@@ -1298,6 +1298,9 @@ pub struct ModeRenderer {
     /// Draw characters and rocks as solid voxel figures (V), or as their
     /// flat pictures.
     pub voxel_figures: bool,
+    /// Pixels at the left, top, right and bottom that a phone's notch or
+    /// corners may cover; the score and map keep out of them.
+    pub insets: [usize; 4],
     figures: Figures,
     /// How each character stands, by sprite slot.
     stances: Vec<Stance>,
@@ -1349,6 +1352,7 @@ impl ModeRenderer {
             eased_player: None,
             terrain_cache: None,
             voxel_figures: true,
+            insets: [0; 4],
             figures: Figures::default(),
             stances: Vec::new(),
             built: None,
@@ -1441,15 +1445,16 @@ impl ModeRenderer {
     /// Score, lives and map.
     fn hud_overlays(&self, list: &mut Vec<Overlay>, w: usize, h: usize) {
         let k = (h / 360).max(1);
+        let [left, top, right, bottom] = self.insets;
         // Score along the top, lives and round along the bottom-left.
-        let bottom_y = h.saturating_sub(FIELD_TOP * k + 8) as i32;
-        for (y, row) in [(8, 0), (bottom_y, H - FIELD_TOP)] {
-            list.push(Overlay::Strip { x: 8, y, row, rows: FIELD_TOP, scale: k });
+        let bottom_y = h.saturating_sub(FIELD_TOP * k + 8 + bottom) as i32;
+        for (y, row) in [(8 + top as i32, 0), (bottom_y, H - FIELD_TOP)] {
+            list.push(Overlay::Strip { x: 8 + left as i32, y, row, rows: FIELD_TOP, scale: k });
         }
         if self.show_map {
             let ih = h * 193 / 540;
             let iw = ih * W / H;
-            let (x, y) = (w.saturating_sub(iw + 10) as i32, 8);
+            let (x, y) = (w.saturating_sub(iw + 10 + right) as i32, 8 + top as i32);
             let (iw, ih) = (iw as i32, ih as i32);
             list.push(Overlay::Fill { x, y, w: iw + 2, h: ih + 2, rgb: 0x606070 });
             list.push(Overlay::Map { x: x + 1, y: y + 1, w: iw, h: ih });

@@ -3,15 +3,16 @@
 //! `Plan`, the same pixels, no smoothing.
 //!
 //! `Gpu::new` fails where this isn't possible (no suitable driver, or not
-//! Windows); the caller then keeps drawing on the processor.
+//! Windows); the caller then keeps drawing on the processor. On iOS the same
+//! code draws through OpenGL ES 3.0, in a view the app provides.
 
-#[cfg(windows)]
-pub use windows::Gpu;
+#[cfg(any(windows, target_os = "ios"))]
+pub use card::Gpu;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "ios")))]
 pub use stub::Gpu;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "ios")))]
 mod stub {
     use crate::modes::{Heightfield, Plan};
 
@@ -33,6 +34,9 @@ mod stub {
         pub fn redraw_picture(&mut self, _: (usize, usize)) {
             match self.0 {}
         }
+        pub fn draw_overlays(&mut self, _: &[crate::modes::Overlay], _: (usize, usize)) {
+            match self.0 {}
+        }
         pub fn read_back(&mut self, _: usize, _: usize) -> Vec<u32> {
             match self.0 {}
         }
@@ -42,15 +46,68 @@ mod stub {
     }
 }
 
-#[cfg(windows)]
-mod windows {
+/// The older OpenGL functions, which Windows has in its own library.
+#[cfg(target_os = "ios")]
+#[allow(non_snake_case)]
+mod es {
+    use std::ffi::c_void;
+
+    pub const GL_BLEND: u32 = 0x0BE2;
+    pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+    pub const GL_DEPTH_BUFFER_BIT: u32 = 0x0100;
+    pub const GL_DEPTH_TEST: u32 = 0x0B71;
+    pub const GL_FLOAT: u32 = 0x1406;
+    pub const GL_LESS: u32 = 0x0201;
+    pub const GL_NEAREST: u32 = 0x2600;
+    pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+    pub const GL_RENDERER: u32 = 0x1F01;
+    pub const GL_SRC_ALPHA: u32 = 0x0302;
+    pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+    pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    pub const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+    pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+    pub const GL_TRIANGLES: u32 = 0x0004;
+    pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+
+    #[link(name = "OpenGLES", kind = "framework")]
+    extern "C" {
+        pub fn glBindTexture(target: u32, texture: u32);
+        pub fn glBlendFunc(from: u32, to: u32);
+        pub fn glClear(what: u32);
+        pub fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+        pub fn glDepthFunc(test: u32);
+        pub fn glDepthMask(on: u8);
+        pub fn glDisable(what: u32);
+        pub fn glDrawArrays(shape: u32, first: i32, count: i32);
+        pub fn glEnable(what: u32);
+        pub fn glGenTextures(n: i32, out: *mut u32);
+        pub fn glGetString(what: u32) -> *const u8;
+        pub fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: *mut c_void);
+        pub fn glTexImage2D(
+            target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32,
+            pixels: *const c_void,
+        );
+        pub fn glTexParameteri(target: u32, name: u32, value: i32);
+        pub fn glViewport(x: i32, y: i32, w: i32, h: i32);
+    }
+}
+
+#[cfg(any(windows, target_os = "ios"))]
+mod card {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::Arc;
 
+    #[cfg(windows)]
     use windows_sys::Win32::Foundation::HWND;
+    #[cfg(windows)]
     use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC, HDC};
+    #[cfg(windows)]
     use windows_sys::Win32::Graphics::OpenGL::*;
+
+    #[cfg(target_os = "ios")]
+    use super::es::*;
 
     use crate::figures::{Figure, Model};
     use crate::modes::{strip_on_black, Heightfield, Overlay, Plan};
@@ -58,7 +115,8 @@ mod windows {
     use crate::terrain_mesh;
 
     const BGRA: u32 = 0x80E1;
-    const RGBA8: i32 = 0x8058;
+    /// How pictures are kept: Apple takes BGRA pixels only for plain RGBA.
+    const STORED: i32 = if cfg!(target_os = "ios") { 0x1908 } else { 0x8058 };
     const CLAMP_TO_EDGE: i32 = 0x812F;
     const TEXTURE0: u32 = 0x84C0;
     const ARRAY_BUFFER: u32 = 0x8892;
@@ -67,6 +125,23 @@ mod windows {
     const VERTEX_SHADER: u32 = 0x8B31;
     const COMPILE_STATUS: u32 = 0x8B81;
     const LINK_STATUS: u32 = 0x8B82;
+
+    /// Finds an OpenGL function by its nul-ended name.
+    #[cfg(windows)]
+    unsafe fn find(name: &'static str) -> Option<unsafe extern "system" fn() -> isize> {
+        // Some drivers return 1, 2, 3 or -1 for "missing".
+        wglGetProcAddress(name.as_ptr()).filter(|f| !matches!(*f as usize as isize, -1..=3))
+    }
+
+    #[cfg(target_os = "ios")]
+    unsafe fn find(name: &'static str) -> Option<unsafe extern "system" fn() -> isize> {
+        extern "C" {
+            fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+        // Apple's RTLD_DEFAULT: look in everything already loaded.
+        let found = dlsym(-2isize as *mut c_void, name.as_ptr().cast());
+        (!found.is_null()).then(|| std::mem::transmute(found))
+    }
 
     /// Declares the OpenGL functions newer than 1.1, which the driver hands
     /// out by name, and a loader for them.
@@ -78,10 +153,8 @@ mod windows {
                 /// Needs a current OpenGL context.
                 unsafe fn load() -> Result<Self, String> {
                     Ok(Self { $($name: {
-                        let found = wglGetProcAddress(concat!(stringify!($name), "\0").as_ptr());
-                        // Some drivers return 1, 2, 3 or -1 for "missing".
-                        match found {
-                            Some(f) if !matches!(f as usize as isize, -1..=3) => std::mem::transmute(f),
+                        match find(concat!(stringify!($name), "\0")) {
+                            Some(f) => std::mem::transmute(f),
                             _ => return Err(concat!("the driver lacks ", stringify!($name)).into()),
                         }
                     },)* })
@@ -317,11 +390,21 @@ void main() {
         vbo: u32,
     }
 
-    pub struct Gpu {
-        gl: Gl,
+    /// The window's OpenGL context. On iOS the app owns it instead.
+    #[cfg(windows)]
+    struct Surface {
         window: HWND,
         dc: HDC,
         context: HGLRC,
+    }
+
+    #[cfg(target_os = "ios")]
+    struct Surface;
+
+    pub struct Gpu {
+        gl: Gl,
+        #[cfg_attr(target_os = "ios", allow(dead_code))]
+        surface: Surface,
         name: String,
         terrain: Program,
         flat: Program,
@@ -342,7 +425,8 @@ void main() {
         texels: Vec<u32>,
     }
 
-    impl Drop for Gpu {
+    #[cfg(windows)]
+    impl Drop for Surface {
         fn drop(&mut self) {
             // SAFETY: both handles came from `new` and are released once.
             unsafe {
@@ -354,8 +438,17 @@ void main() {
     }
 
     impl Gpu {
+        /// Takes over the OpenGL ES 3.0 context current on this thread, which
+        /// must stay current for every later call.
+        #[cfg(target_os = "ios")]
+        pub fn current() -> Result<Self, String> {
+            // SAFETY: the caller made a context current.
+            unsafe { Self::set_up(Surface) }
+        }
+
         /// Sets the window up for the graphics card. Call before anything
         /// else is drawn in it, and drop the `Gpu` before the window.
+        #[cfg(windows)]
         pub fn new(window: &minifb::Window) -> Result<Self, String> {
             let hwnd = window.get_window_handle() as HWND;
             // SAFETY: the window is open, the context is made current on this
@@ -385,15 +478,12 @@ void main() {
                     ReleaseDC(hwnd, dc);
                     return Err("OpenGL would not start".into());
                 }
-                Self::set_up(hwnd, dc, context).inspect_err(|_| {
-                    wglMakeCurrent(dc, std::ptr::null_mut());
-                    wglDeleteContext(context);
-                    ReleaseDC(hwnd, dc);
-                })
+                // Dropping the surface on failure closes it.
+                Self::set_up(Surface { window: hwnd, dc, context })
             }
         }
 
-        unsafe fn set_up(window: HWND, dc: HDC, context: HGLRC) -> Result<Self, String> {
+        unsafe fn set_up(surface: Surface) -> Result<Self, String> {
             let text = |what: u32| {
                 let p = glGetString(what);
                 if p.is_null() {
@@ -402,18 +492,22 @@ void main() {
                     CStr::from_ptr(p as *const c_char).to_string_lossy().into_owned()
                 }
             };
-            let (name, version) = (text(GL_RENDERER), text(GL_VERSION));
-            let mut parts = version.split(['.', ' ']).map(|n| n.parse::<u32>().unwrap_or(0));
-            let number = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-            if number < (3, 3) || name.contains("GDI Generic") {
-                return Err(format!("needs OpenGL 3.3, but {name} has {version}"));
+            let name = text(GL_RENDERER);
+            #[cfg(windows)]
+            {
+                let version = text(GL_VERSION);
+                let mut parts = version.split(['.', ' ']).map(|n| n.parse::<u32>().unwrap_or(0));
+                let number = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+                if number < (3, 3) || name.contains("GDI Generic") {
+                    return Err(format!("needs OpenGL 3.3, but {name} has {version}"));
+                }
+                // No waiting for the monitor: `--fps` sets the pace.
+                if let Some(f) = find("wglSwapIntervalEXT\0") {
+                    let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+                    set(0);
+                }
             }
             let gl = Gl::load()?;
-            // No waiting for the monitor: `--fps` sets the pace.
-            if let Some(f) = wglGetProcAddress(c"wglSwapIntervalEXT".as_ptr() as *const u8) {
-                let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-                set(0);
-            }
             let field = |s: &str| {
                 s.replace("FIELD_W", &W.to_string())
                     .replace("FIELD_H", &FIELD_ROWS.to_string())
@@ -441,9 +535,7 @@ void main() {
             let [ground, beyond, pack, arcade, picture, atlas] = t;
             Ok(Self {
                 gl,
-                window,
-                dc,
-                context,
+                surface,
                 name,
                 terrain,
                 flat,
@@ -568,6 +660,17 @@ void main() {
             }
         }
 
+        /// Draws overlays over the picture, in window pixels. `Map` and
+        /// `Strip` need the arcade picture `draw_3d` sent, so not those.
+        pub fn draw_overlays(&mut self, list: &[Overlay], (w, h): (usize, usize)) {
+            // SAFETY: as in `draw_3d`.
+            unsafe {
+                glDisable(GL_DEPTH_TEST);
+                glEnable(GL_BLEND);
+                self.draw_shapes(&overlay_shapes(list), self.arcade, [w as f32, h as f32], ANY_DEPTH);
+            }
+        }
+
         /// Copies the drawn, not yet shown picture back, for checks.
         pub fn read_back(&mut self, w: usize, h: usize) -> Vec<u32> {
             let mut raw = vec![0u32; w * h];
@@ -577,9 +680,10 @@ void main() {
         }
 
         /// Shows what was drawn.
+        #[cfg(windows)]
         pub fn present(&mut self) {
             // SAFETY: `dc` belongs to the open window.
-            unsafe { SwapBuffers(self.dc) };
+            unsafe { SwapBuffers(self.surface.dc) };
         }
 
         unsafe fn draw_figure(&mut self, figure: &Figure, plan: &Plan, clip: [f32; 2]) {
@@ -743,7 +847,7 @@ void main() {
         assert!(pixels.len() >= w * h);
         glBindTexture(GL_TEXTURE_2D, texture);
         let (w, h) = (w as i32, h as i32);
-        glTexImage2D(GL_TEXTURE_2D, 0, RGBA8, w, h, 0, BGRA, GL_UNSIGNED_BYTE, pixels.as_ptr().cast());
+        glTexImage2D(GL_TEXTURE_2D, 0, STORED, w, h, 0, BGRA, GL_UNSIGNED_BYTE, pixels.as_ptr().cast());
     }
 
     /// Compiles a program and describes its corners: `sizes` lists how many
@@ -760,6 +864,11 @@ void main() {
         let id = (gl.glCreateProgram)();
         for (kind, source) in [(VERTEX_SHADER, vertex), (FRAGMENT_SHADER, fragment)] {
             let shader = (gl.glCreateShader)(kind);
+            #[cfg(target_os = "ios")]
+            let source = &source.replace(
+                "#version 330",
+                "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;",
+            );
             let (text, size) = (source.as_ptr() as *const c_char, source.len() as i32);
             (gl.glShaderSource)(shader, 1, &text, &size);
             (gl.glCompileShader)(shader);

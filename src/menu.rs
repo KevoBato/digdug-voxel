@@ -99,9 +99,21 @@ impl Page {
         }
     }
 
-    fn items(self) -> &'static [Item] {
+    /// Phones have no use for the lines about windows and quitting.
+    fn items(self, touch: bool) -> &'static [Item] {
         use Item::*;
         match self {
+            Self::Main if touch => &[
+                Resume,
+                NewGame(1),
+                NewGame(2),
+                View,
+                Volume,
+                Open(Page::Picture),
+                Open(Page::Game),
+                Open(Page::Controls),
+            ],
+            Self::Picture if touch => &[View, Camera, Zoom, Figures, Map, ShowFps, Back],
             Self::Main => &[
                 Resume,
                 NewGame(1),
@@ -119,8 +131,13 @@ impl Page {
         }
     }
 
-    fn notes(self) -> &'static [&'static str] {
+    fn notes(self, touch: bool) -> &'static [&'static str] {
         match self {
+            Self::Controls if touch => &[
+                "DRAG ON THE LEFT TO MOVE",
+                "TOUCH THE RIGHT SIDE TO PUMP",
+                "OR CONNECT A CONTROLLER",
+            ],
             Self::Game => &["LIVES AND DIFFICULTY", "CHANGE WITH THE NEXT NEW GAME"],
             Self::Controls => &[
                 "MOVE    D-PAD OR LEFT STICK",
@@ -235,15 +252,68 @@ pub struct Menu {
     main_row: usize,
     /// Asked once whether to end the game in progress.
     sure: bool,
+    /// Laid out for fingers: see `for_touch`.
+    touch: bool,
+}
+
+/// Size of the menu in letters, and where its lines start and how far apart
+/// they are, in eighths of a letter.
+const COLS: i32 = 34;
+const ROWS: i32 = 27;
+const FIRST_LINE: i32 = 34;
+
+/// Screen pixels per letter pixel, and the menu's left and top edges.
+fn place(w: usize, h: usize) -> (i32, i32, i32) {
+    let (w, h) = (w as i32, h as i32);
+    let k = (w / (COLS * 8)).min(h / (ROWS * 8)).max(1);
+    (k, (w - COLS * 8 * k) / 2, (h - ROWS * 8 * k) / 2)
 }
 
 impl Menu {
+    /// A menu for a touch screen, used with `tap`.
+    pub fn for_touch() -> Self {
+        Self { touch: true, ..Self::default() }
+    }
+
+    fn line_height(&self) -> i32 {
+        if self.touch { 18 } else { 14 }
+    }
+
+    /// Handles a tap at `x`, `y` on a `w` by `h` screen. A tap on a line
+    /// chooses it, or steps its setting: back on the left half of its value,
+    /// forward anywhere else. A tap outside the menu goes back.
+    pub fn tap(
+        &mut self, (x, y): (i32, i32), (w, h): (usize, usize), s: &mut Settings, playing: bool,
+    ) -> Option<Action> {
+        let page = self.page?;
+        let (k, left, top) = place(w, h);
+        if x < left || y < top || x >= left + COLS * 8 * k || y >= top + ROWS * 8 * k {
+            return self.press(BACK, s, playing);
+        }
+        let (col, row) = ((x - left) / k, (y - top) / k);
+        let step = self.line_height();
+        let line = (row - FIRST_LINE + (step - 8) / 2).div_euclid(step);
+        let items = page.items(self.touch);
+        let item = *usize::try_from(line).ok().and_then(|i| items.get(i))?;
+        if self.row != line as usize {
+            (self.row, self.sure) = (line as usize, false);
+        }
+        let Some(value) = item.value(s) else { return self.press(CHOOSE, s, playing) };
+        // Values are drawn as "< value >", ending a letter from the edge.
+        let start = (COLS - 1 - (value.chars().count() as i32 + 4)) * 8;
+        let middle = (start + (COLS - 1) * 8) / 2;
+        let by = if (start - 8..middle).contains(&col) { -1 } else { 1 };
+        // A tap can't be held to repeat, so zoom moves further.
+        item.change(s, if item == Item::Zoom { by * 3 } else { by });
+        None
+    }
+
     pub fn is_open(&self) -> bool {
         self.page.is_some()
     }
 
     pub fn open(&mut self) {
-        *self = Self { page: Some(Page::Main), ..Self::default() };
+        *self = Self { page: Some(Page::Main), touch: self.touch, ..Self::default() };
     }
 
     pub fn close(&mut self) {
@@ -251,7 +321,7 @@ impl Menu {
     }
 
     pub fn selected(&self) -> Option<Item> {
-        self.page.map(|p| p.items()[self.row])
+        self.page.map(|p| p.items(self.touch)[self.row])
     }
 
     /// Handles presses. `playing` means a game is in progress, which ending
@@ -263,7 +333,8 @@ impl Menu {
             }
             return None;
         };
-        let count = page.items().len();
+        let items = page.items(self.touch);
+        let count = items.len();
         if pressed & (UP | DOWN | BACK | TOGGLE | ESCAPE) != 0 {
             self.sure = false;
         }
@@ -276,9 +347,9 @@ impl Menu {
         } else if pressed & DOWN != 0 {
             self.row = (self.row + 1) % count;
         } else if pressed & (LEFT | RIGHT) != 0 {
-            page.items()[self.row].change(s, if pressed & LEFT != 0 { -1 } else { 1 });
+            items[self.row].change(s, if pressed & LEFT != 0 { -1 } else { 1 });
         } else if pressed & CHOOSE != 0 {
-            let item = page.items()[self.row];
+            let item = items[self.row];
             match item {
                 Item::Resume => self.close(),
                 Item::Back => self.back(page),
@@ -308,15 +379,12 @@ impl Menu {
 
     /// Draws the open menu over a `w` by `h` picture.
     pub fn draw(&self, s: &Settings, pad: Option<&str>, letters: &Letters, w: usize, h: usize) -> Vec<Overlay> {
-        const COLS: i32 = 34;
-        const ROWS: i32 = 27;
         let (red, yellow, white, blue, grey): (u32, u32, u32, u32, u32) =
             (0xFF0000, 0xFFDE00, 0xDEDEDE, 0x47B8FF, 0x909090);
         let mut out = Vec::new();
         let Some(page) = self.page else { return out };
+        let (k, left, top) = place(w, h);
         let (w, h) = (w as i32, h as i32);
-        let k = (w / (COLS * 8)).min(h / (ROWS * 8)).max(1);
-        let (left, top) = ((w - COLS * 8 * k) / 2, (h - ROWS * 8 * k) / 2);
         out.push(Overlay::Dim { x: 0, y: 0, w, h, keep: 0.45 });
         out.push(Overlay::Dim { x: left, y: top, w: COLS * 8 * k, h: ROWS * 8 * k, keep: 0.25 });
         // `col` and `row` count eighths of a letter.
@@ -327,8 +395,8 @@ impl Menu {
         };
         let middle = |t: &str| (COLS - t.chars().count() as i32) * 4;
         text(page.title(), middle(page.title()), 12, red);
-        let mut y = 34;
-        for (i, item) in page.items().iter().enumerate() {
+        let mut y = FIRST_LINE;
+        for (i, item) in page.items(self.touch).iter().enumerate() {
             let chosen = i == self.row;
             let rgb = if chosen { yellow } else { white };
             if chosen {
@@ -340,16 +408,19 @@ impl Menu {
                 let v = if chosen { format!("< {v} >") } else { format!("{v}  ") };
                 text(&v, (COLS - 1 - v.chars().count() as i32) * 8, y, if chosen { yellow } else { blue });
             }
-            y += 14;
+            y += self.line_height();
         }
         y += 6;
-        for note in page.notes() {
+        for note in page.notes(self.touch) {
             text(note, 24, y, grey);
             y += 11;
         }
-        let pad = pad.map_or("NO CONTROLLER FOUND".into(), |p| format!("{p} CONTROLLER"));
+        let touch = self.touch && pad.is_none();
+        let pad = pad.map_or(if touch { "TOUCH CONTROLS" } else { "NO CONTROLLER FOUND" }.into(), |p| format!("{p} CONTROLLER"));
         text(&pad, middle(&pad), ROWS * 8 - 32, grey);
-        let help = if pad.starts_with("NO ") { "ARROWS  ENTER CHOOSE  ESC BACK" } else { "D-PAD  A CHOOSE  B BACK" };
+        let help = if touch {
+            "TAP A LINE TO CHANGE IT"
+        } else if pad.starts_with("NO ") { "ARROWS  ENTER CHOOSE  ESC BACK" } else { "D-PAD  A CHOOSE  B BACK" };
         text(help, middle(help), ROWS * 8 - 18, grey);
         out
     }
@@ -443,7 +514,7 @@ mod tests {
     #[test]
     fn every_setting_can_be_changed_from_the_menu() {
         for page in [Page::Main, Page::Picture, Page::Game, Page::Controls] {
-            for item in page.items() {
+            for item in page.items(false) {
                 let mut s = Settings { view: ViewMode::ThirdPerson, volume: 5, ..Settings::default() };
                 if item.value(&s).is_none() {
                     continue;
@@ -501,12 +572,12 @@ mod tests {
         for page in [Page::Main, Page::Picture, Page::Game, Page::Controls] {
             for view in VIEWS {
                 let s = Settings { view: view.0, ..Settings::default() };
-                for item in page.items() {
+                for item in page.items(false) {
                     let value = item.value(&s).map_or(0, |v| v.len() + 4);
                     assert!(3 + item.label().len() + value < 34, "{item:?}");
                 }
-                for row in 0..page.items().len() {
-                    let m = Menu { page: Some(page), row, main_row: 0, sure: true };
+                for row in 0..page.items(false).len() {
+                    let m = Menu { page: Some(page), row, main_row: 0, sure: true, touch: false };
                     for (w, h) in [(720, 912), (1920, 1080), (1280, 720)] {
                         for o in m.draw(&s, Some("PLAYSTATION"), &letters, w, h) {
                             if let Overlay::Fill { x, y, w: fw, h: fh, .. } = o {
@@ -518,8 +589,42 @@ mod tests {
             }
         }
         let known = |c: char| matches!(c, 'A'..='Z' | '0'..='9' | '.' | ' ') || sign(c).is_some();
-        for note in [Page::Game, Page::Controls].iter().flat_map(|p| p.notes()) {
+        for note in [Page::Game, Page::Controls].iter().flat_map(|p| [p.notes(false), p.notes(true)].concat()) {
             assert!(note.len() <= 31 && note.chars().all(known), "{note}");
+        }
+    }
+
+    #[test]
+    fn taps_reach_every_line_of_a_phone_menu() {
+        let letters = vec![[[1u8; 8]; 8]; 128];
+        for size in [(1792, 828), (828, 1064)] {
+            let (k, left, top) = place(size.0, size.1);
+            for page in [Page::Main, Page::Picture, Page::Game, Page::Controls] {
+                for (row, item) in page.items(true).iter().enumerate() {
+                    let mut m = Menu { page: Some(page), ..Menu::for_touch() };
+                    let mut s = Settings { view: ViewMode::ThirdPerson, volume: 5, ..Settings::default() };
+                    let before = s.clone();
+                    let y = top + (FIRST_LINE + row as i32 * 18 + 4) * k;
+                    // The lines and what is under them must not touch.
+                    assert!(y + 4 * k < top + (ROWS * 8 - 32) * k);
+                    let right = left + (COLS - 2) * 8 * k;
+                    let action = m.tap((right, y), size, &mut s, false);
+                    if let Some(value) = item.value(&before) {
+                        assert_ne!(s, before, "{item:?}");
+                        // Back again, by the arrow on the left of the value.
+                        let arrow = COLS - 1 - (item.value(&s).unwrap_or(value).len() as i32 + 4);
+                        m.tap((left + (arrow * 8 + 4) * k, y), size, &mut s, false);
+                        assert_eq!(s.to_text(), before.to_text(), "{item:?}");
+                    } else {
+                        assert!(action.is_some() || m.page != Some(page), "{item:?}");
+                    }
+                }
+            }
+            let (mut m, mut s) = (Menu::for_touch(), Settings::default());
+            m.open();
+            assert!(!m.draw(&s, None, &letters, size.0, size.1).is_empty());
+            m.tap((0, 0), size, &mut s, true);
+            assert!(!m.is_open());
         }
     }
 }

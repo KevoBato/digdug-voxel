@@ -8,7 +8,10 @@ pub mod gpu;
 pub mod hardware;
 pub mod hd;
 pub mod hd3d;
+#[cfg(target_os = "ios")]
+pub mod ios;
 pub mod menu;
+pub mod mobile;
 pub mod modes;
 mod namco51;
 pub mod pad;

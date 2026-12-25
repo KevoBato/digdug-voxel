@@ -6,6 +6,7 @@
 //! pictures, then cut to the same box as the scene's original sprite image.
 use std::sync::Arc;
 
+use crate::hardware::DigDugMachine;
 use crate::png::Image;
 use crate::rom::DigDugRoms;
 use crate::scene::{HdArt, Scene, H, W};
@@ -14,6 +15,23 @@ use crate::video::TILEADDR;
 
 /// Most enlargement used in 3D; more would only cost memory and time.
 pub const MAX_K: usize = 4;
+
+/// Updates the 3D scene from the machine after a game tick.
+pub fn refresh_scene(scene: &mut Scene, machine: &DigDugMachine, hd3d: Option<&mut Hd3d>) {
+    scene.update(
+        &machine.bus.shared_ram,
+        machine.bus.video_latch,
+        &machine.bus.roms,
+    );
+    if let Some(hd) = hd3d {
+        hd.apply(
+            scene,
+            &machine.bus.shared_ram,
+            machine.bus.video_latch,
+            &machine.bus.roms,
+        );
+    }
+}
 
 pub struct Hd3d {
     pack: TexturePack,

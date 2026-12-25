@@ -14,7 +14,8 @@ path = "src/main.rs"
 name = "analyze"
 path = "src/bin/analyze.rs"
 
-[dependencies]
+# iOS has its own app around the library, in `ios/`.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
 minifb = "0.27"
 
 [target.'cfg(windows)'.dependencies]

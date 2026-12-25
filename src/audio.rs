@@ -16,11 +16,9 @@ use windows_sys::Win32::Media::Audio::{
 };
 
 pub const SAMPLE_RATE: u32 = 44_100;
-#[cfg(windows)]
 const SAMPLES_PER_120HZ_TICK: usize = (SAMPLE_RATE as usize) / 120; // 367 samples per 120Hz Sound CPU NMI tick (~8.33ms)
 #[cfg(windows)]
 const NUM_BUFFERS: usize = 6; // 6 * 8.33ms = ~50ms ring buffer lookahead
-#[cfg(windows)]
 const WSG_CLOCK: u64 = 96_000; // 18.432 MHz / 6 / 32
 
 struct SharedWsgState {
@@ -31,6 +29,76 @@ struct SharedWsgState {
     /// Loudness from 0 to 10.
     volume: i32,
     paused: bool,
+}
+
+/// Turns the queued register ticks into sound, however many samples at a time
+/// the sound system asks for.
+pub struct Synth {
+    state: Arc<Mutex<SharedWsgState>>,
+    phase: [u32; 3],
+    regs: [u8; 32],
+    wavetable: [[u8; 32]; 8],
+    volume: i32,
+    /// Samples left of the current tick.
+    left: usize,
+}
+
+impl Synth {
+    fn new(state: Arc<Mutex<SharedWsgState>>) -> Self {
+        Self { state, phase: [0; 3], regs: [0; 32], wavetable: [[8; 32]; 8], volume: 0, left: 0 }
+    }
+
+    fn next_tick(&mut self) {
+        self.left = SAMPLES_PER_120HZ_TICK;
+        let Ok(mut guard) = self.state.lock() else {
+            self.volume = 0;
+            return;
+        };
+        self.regs = guard.tick_queue.pop_front().unwrap_or(guard.last_regs);
+        self.wavetable = guard.wavetable;
+        self.volume = if guard.paused || !guard.active { 0 } else { guard.volume };
+    }
+
+    /// Fills `out` with the next samples, mono at `SAMPLE_RATE`.
+    pub fn fill(&mut self, mut out: &mut [i16]) {
+        while !out.is_empty() {
+            if self.left == 0 {
+                self.next_tick();
+            }
+            let (now, later) = out.split_at_mut(self.left.min(out.len()));
+            self.left -= now.len();
+            self.play(now);
+            out = later;
+        }
+    }
+
+    fn play(&mut self, buf: &mut [i16]) {
+        if self.volume == 0 {
+            buf.fill(0);
+            return;
+        }
+        let r = &self.regs;
+        let nibbles = |from: usize, to: usize, shift: u32| -> u32 {
+            (from..=to).enumerate().map(|(i, at)| (u32::from(r[at]) & 0x0F) << (shift + 4 * i as u32)).sum()
+        };
+        // Only the first voice has the lowest four bits of pitch.
+        let freqs = [nibbles(0x10, 0x14, 0), nibbles(0x16, 0x19, 4), nibbles(0x1B, 0x1E, 4)];
+        let waves = [0x05, 0x0A, 0x0F].map(|at: usize| usize::from(r[at] & 0x07));
+        let vols = [0x15, 0x1A, 0x1F].map(|at: usize| i32::from(r[at] & 0x0F));
+        let steps_fp8 = freqs.map(|f| ((u64::from(f) * WSG_CLOCK * 256) / u64::from(SAMPLE_RATE)) as u32);
+        for sample_out in buf.iter_mut() {
+            let mut mix: i32 = 0;
+            for ch in 0..3 {
+                if vols[ch] > 0 && freqs[ch] > 0 {
+                    self.phase[ch] = self.phase[ch].wrapping_add(steps_fp8[ch]) & 0x0FFF_FFFF;
+                    let sample_idx = ((self.phase[ch] >> 23) & 0x1F) as usize;
+                    let wave_sample = i32::from(self.wavetable[waves[ch]][sample_idx]) - 8;
+                    mix += wave_sample * vols[ch];
+                }
+            }
+            *sample_out = (mix * 45 * self.volume / 10).clamp(-32767, 32767) as i16;
+        }
+    }
 }
 
 pub struct NamcoWsgAudio {
@@ -55,7 +123,7 @@ impl NamcoWsgAudio {
 
         #[cfg(windows)]
         {
-            let state_clone = Arc::clone(&state);
+            let mut synth = Synth::new(Arc::clone(&state));
             let running_clone = Arc::clone(&running);
 
             thread::spawn(move || {
@@ -100,7 +168,6 @@ impl NamcoWsgAudio {
                 headers.push(hdr);
             }
 
-            let mut phase = [0u32; 3];
             let mut current_buf = 0usize;
 
             while running_clone.load(Ordering::Relaxed) {
@@ -110,67 +177,7 @@ impl NamcoWsgAudio {
                     continue;
                 }
 
-                let (sound_regs, wavetable, volume) = {
-                    if let Ok(mut guard) = state_clone.lock() {
-                        let regs = guard.tick_queue.pop_front().unwrap_or(guard.last_regs);
-                        let silent = guard.paused || !guard.active;
-                        (regs, guard.wavetable, if silent { 0 } else { guard.volume })
-                    } else {
-                        ([0u8; 32], [[8u8; 32]; 8], 0)
-                    }
-                };
-
-                let buf = &mut buffers[current_buf];
-                if volume == 0 {
-                    buf.fill(0);
-                } else {
-                    let waves: [usize; 3] = [
-                        (sound_regs[0x05] & 0x07) as usize,
-                        (sound_regs[0x0A] & 0x07) as usize,
-                        (sound_regs[0x0F] & 0x07) as usize,
-                    ];
-
-                    let freqs: [u32; 3] = [
-                        (sound_regs[0x10] as u32 & 0x0F)
-                            | ((sound_regs[0x11] as u32 & 0x0F) << 4)
-                            | ((sound_regs[0x12] as u32 & 0x0F) << 8)
-                            | ((sound_regs[0x13] as u32 & 0x0F) << 12)
-                            | ((sound_regs[0x14] as u32 & 0x0F) << 16),
-                        ((sound_regs[0x16] as u32 & 0x0F) << 4)
-                            | ((sound_regs[0x17] as u32 & 0x0F) << 8)
-                            | ((sound_regs[0x18] as u32 & 0x0F) << 12)
-                            | ((sound_regs[0x19] as u32 & 0x0F) << 16),
-                        ((sound_regs[0x1B] as u32 & 0x0F) << 4)
-                            | ((sound_regs[0x1C] as u32 & 0x0F) << 8)
-                            | ((sound_regs[0x1D] as u32 & 0x0F) << 12)
-                            | ((sound_regs[0x1E] as u32 & 0x0F) << 16),
-                    ];
-
-                    let vols: [i32; 3] = [
-                        (sound_regs[0x15] & 0x0F) as i32,
-                        (sound_regs[0x1A] & 0x0F) as i32,
-                        (sound_regs[0x1F] & 0x0F) as i32,
-                    ];
-
-                    let steps_fp8: [u32; 3] = [
-                        ((freqs[0] as u64 * WSG_CLOCK * 256) / SAMPLE_RATE as u64) as u32,
-                        ((freqs[1] as u64 * WSG_CLOCK * 256) / SAMPLE_RATE as u64) as u32,
-                        ((freqs[2] as u64 * WSG_CLOCK * 256) / SAMPLE_RATE as u64) as u32,
-                    ];
-
-                    for sample_out in buf.iter_mut() {
-                        let mut mix: i32 = 0;
-                        for ch in 0..3 {
-                            if vols[ch] > 0 && freqs[ch] > 0 {
-                                phase[ch] = phase[ch].wrapping_add(steps_fp8[ch]) & 0x0FFF_FFFF;
-                                let sample_idx = ((phase[ch] >> 23) & 0x1F) as usize;
-                                let wave_sample = wavetable[waves[ch]][sample_idx] as i32 - 8;
-                                mix += wave_sample * vols[ch];
-                            }
-                        }
-                        *sample_out = (mix * 45 * volume / 10).clamp(-32767, 32767) as i16;
-                    }
-                }
+                synth.fill(&mut buffers[current_buf][..]);
 
                 hdr.dwFlags &= !WHDR_DONE;
                 unsafe {
@@ -191,6 +198,12 @@ impl NamcoWsgAudio {
         }
 
         Self { state, running }
+    }
+
+    /// A synthesizer for this sound, for systems that ask for samples
+    /// themselves. Each takes ticks from the same queue, so use only one.
+    pub fn synth(&self) -> Synth {
+        Synth::new(Arc::clone(&self.state))
     }
 
     /// Sets the loudness, from 0 to 10, and whether to be silent for now.
@@ -227,5 +240,53 @@ impl NamcoWsgAudio {
 impl Drop for NamcoWsgAudio {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A few ticks of a steady tone on all three voices.
+    fn tone() -> NamcoWsgAudio {
+        let state = SharedWsgState {
+            tick_queue: VecDeque::new(),
+            last_regs: [0; 32],
+            wavetable: [[8; 32]; 8],
+            active: false,
+            volume: 10,
+            paused: false,
+        };
+        let running = Arc::new(AtomicBool::new(true));
+        let mut audio = NamcoWsgAudio { state: Arc::new(Mutex::new(state)), running };
+        let mut regs = [0u8; 32];
+        for at in [0x12, 0x17, 0x1D, 0x15, 0x1A, 0x1F] {
+            regs[at] = 9;
+        }
+        let wave: [u8; 32] = std::array::from_fn(|i| if i < 16 { 15 } else { 0 });
+        audio.push_frame(&regs, &regs, &[wave; 8]);
+        audio
+    }
+
+    #[test]
+    fn sound_is_the_same_in_pieces_of_any_size() {
+        let mut whole = [0i16; 3000];
+        tone().synth().fill(&mut whole);
+        assert!(whole.iter().any(|s| *s > 1000) && whole.iter().any(|s| *s < -1000));
+        for piece in [1, 256, 367, 1024] {
+            let mut parts = [0i16; 3000];
+            let mut synth = tone().synth();
+            parts.chunks_mut(piece).for_each(|c| synth.fill(c));
+            assert_eq!(parts[..], whole[..], "pieces of {piece}");
+        }
+    }
+
+    #[test]
+    fn a_paused_game_is_silent() {
+        let mut audio = tone();
+        audio.set_volume(10, true);
+        let mut out = [1i16; 1000];
+        audio.synth().fill(&mut out);
+        assert!(out.iter().all(|s| *s == 0));
     }
 }
