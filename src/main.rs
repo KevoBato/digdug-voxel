@@ -169,6 +169,13 @@ fn show_frame(
                     &machine.bus.roms,
                 );
             }
+            // Draw at the window's own size, following resizes.
+            let (w, h) = window.get_size();
+            renderer.set_output_size(w, h);
+            let (w, h) = renderer.frame_size();
+            if mode_fb.len() < w * h {
+                mode_fb.resize(w * h, 0);
+            }
             let (w, h) = renderer.render(scene, &arcade_fb[..], mode_fb);
             window
                 .update_with_buffer(&mode_fb[..w * h], w, h)
@@ -711,9 +718,10 @@ fn main() {
         loop_frames += 1;
         if test_window_frames && loop_frames >= 10 {
             println!(
-                "({:?}) 10 window frames rendered and presented successfully! Window: {:?}",
+                "({:?}) 10 window frames rendered and presented successfully! Window: {:?}, view: {:?}",
                 t0.elapsed(),
-                window.get_size()
+                window.get_size(),
+                renderer.frame_size()
             );
             break;
         }
