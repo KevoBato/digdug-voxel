@@ -4,13 +4,14 @@ use std::time::Instant;
 use digdug_re::audio::NamcoWsgAudio;
 use digdug_re::display::{monitor_size, DisplayOptions, WidePresenter};
 use digdug_re::frame_clock::{FpsMeter, FrameCap, FrameClock};
+use digdug_re::gpu::Gpu;
 use digdug_re::hardware::{
     DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
     INPUT_START2, INPUT_UP,
 };
 use digdug_re::hd3d::Hd3d;
 use digdug_re::modes::{
-    draw_counter, ModeRenderer, Motion, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W,
+    counter_overlays, draw_counter, ModeRenderer, Motion, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W,
 };
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
@@ -24,8 +25,8 @@ use minifb::{Key, KeyRepeat, Window, WindowOptions};
 /// Colour of the frame-rate counter.
 const COUNTER_RGB: u32 = 0x60FF60;
 
-// `--3d-4k` lets the voxel and first-person views draw up to 3840x2160
-// (they stop at 1920x1080 otherwise, since the CPU renderer is costly at 4K).
+// `--3d-4k` lets the 3D views draw up to 3840x2160 with `--cpu` (they stop at
+// 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
     "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [F10] FPS";
 
@@ -166,11 +167,50 @@ fn refresh_scene(scene: &mut Scene, machine: &DigDugMachine, hd3d: Option<&mut H
     }
 }
 
+/// Starts the graphics card in `window`, unless `--cpu` asks not to. Without
+/// a suitable driver the game draws on the processor instead.
+fn open_gpu(window: &Window, args: &[String]) -> Option<Gpu> {
+    if args.iter().any(|a| a == "--cpu") {
+        println!("Drawing on the processor (--cpu)");
+        return None;
+    }
+    match Gpu::new(window) {
+        Ok(gpu) => {
+            println!("Drawing on the graphics card: {}", gpu.name());
+            Some(gpu)
+        }
+        Err(e) => {
+            eprintln!("digdug: drawing on the processor, no graphics card: {e}");
+            None
+        }
+    }
+}
+
+/// Shows a finished picture in the window.
+fn show_picture(window: &mut Window, gpu: Option<&mut Gpu>, pixels: &[u32], w: usize, h: usize) {
+    match gpu {
+        Some(gpu) => {
+            let size = window.get_size();
+            // A minimized window has no size.
+            if size.0 > 0 && size.1 > 0 {
+                gpu.draw_picture(&pixels[..w * h], (w, h), size);
+                gpu.present();
+            }
+            window.update();
+        }
+        None => window
+            .update_with_buffer(&pixels[..w * h], w, h)
+            .expect("Failed to update window framebuffer"),
+    }
+}
+
 /// Draws the frame in the current view mode. The 3D views place the camera
-/// and characters `alpha` of the way from the previous tick (`prev`).
+/// and characters `alpha` of the way from the previous tick (`prev`). `fresh`
+/// means a tick ran or the view changed since the last frame.
 #[allow(clippy::too_many_arguments)]
 fn show_frame(
     window: &mut Window,
+    mut gpu: Option<&mut Gpu>,
     machine: &DigDugMachine,
     arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
     window_fb: &mut [u32],
@@ -183,10 +223,22 @@ fn show_frame(
     frame_dt: f32,
     counter: Option<&str>,
     show_telemetry: bool,
+    fresh: bool,
 ) {
+    if let Some(gpu) = gpu.as_deref_mut().filter(|_| !fresh && !renderer.mode.is_3d()) {
+        // The 2D views only change on game ticks: show the same one again.
+        let size = window.get_size();
+        if size.0 > 0 && size.1 > 0 {
+            gpu.redraw_picture(size);
+            gpu.present();
+        }
+        window.update();
+        return;
+    }
     match renderer.mode {
         ViewMode::Classic => present(
             window,
+            gpu,
             machine,
             arcade_fb,
             window_fb,
@@ -196,6 +248,7 @@ fn show_frame(
         ),
         ViewMode::Widescreen => present(
             window,
+            gpu,
             machine,
             arcade_fb,
             window_fb,
@@ -208,18 +261,32 @@ fn show_frame(
             let (win_w, win_h) = window.get_size();
             renderer.set_output_size(win_w, win_h);
             let (fw, fh) = renderer.frame_size();
+            let counter_at = |h: usize| (8, h.saturating_sub(h / 6), (h / 270).max(2));
+            if let Some(gpu) = gpu.as_deref_mut().filter(|_| win_w > 0 && win_h > 0) {
+                let (terrain, mut plan) = renderer.plan_for_gpu(scene, prev, alpha, frame_dt);
+                if let Some(text) = counter {
+                    let (x, y, k) = counter_at(fh);
+                    counter_overlays(&mut plan.overlays, text, x, y, k, COUNTER_RGB);
+                }
+                gpu.draw_3d(terrain, &plan, &arcade_fb[..]);
+                gpu.present();
+                window.update();
+                return;
+            }
+            if gpu.is_some() {
+                window.update();
+                return;
+            }
             if mode_fb.len() < fw * fh {
                 mode_fb.resize(fw * fh, 0);
             }
             let (w, h) =
                 renderer.render_between(scene, prev, alpha, frame_dt, &arcade_fb[..], mode_fb);
             if let Some(text) = counter {
-                let y = h.saturating_sub(h / 6);
-                draw_counter(mode_fb, w, h, text, 8, y, (h / 270).max(2), COUNTER_RGB);
+                let (x, y, k) = counter_at(h);
+                draw_counter(mode_fb, w, h, text, x, y, k, COUNTER_RGB);
             }
-            window
-                .update_with_buffer(&mode_fb[..w * h], w, h)
-                .expect("Failed to update window framebuffer");
+            show_picture(window, None, mode_fb, w, h);
         }
     }
 }
@@ -250,6 +317,7 @@ fn show_rom_error_and_exit(err: &str) -> ! {
 /// Shows the current frame in the widescreen view, or in the original cabinet window.
 fn present(
     window: &mut Window,
+    gpu: Option<&mut Gpu>,
     machine: &DigDugMachine,
     arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
     window_fb: &mut [u32],
@@ -257,7 +325,7 @@ fn present(
     show_telemetry: bool,
     counter: Option<&str>,
 ) {
-    let shown = if let Some(wide) = wide {
+    if let Some(wide) = wide {
         // Follows resizing. A minimized window reports no size.
         let (w, h) = window.get_size();
         let (w, h) = (w.max(ARCADE_WIDTH), h.max(ARCADE_HEIGHT));
@@ -266,18 +334,17 @@ fn present(
             Some(text) => {
                 let mut copy = frame.to_vec();
                 draw_counter(&mut copy, w, h, text, 8, 8, (h / 270).max(2), COUNTER_RGB);
-                window.update_with_buffer(&copy, w, h)
+                show_picture(window, gpu, &copy, w, h)
             }
-            None => window.update_with_buffer(frame, w, h),
+            None => show_picture(window, gpu, frame, w, h),
         }
     } else {
         let fb_w = render_workbench_window(machine, arcade_fb, window_fb, show_telemetry);
         if let Some(text) = counter {
             draw_counter(window_fb, fb_w, WINDOW_HEIGHT, text, 8, 40, 3, COUNTER_RGB);
         }
-        window.update_with_buffer(&window_fb[..fb_w * WINDOW_HEIGHT], fb_w, WINDOW_HEIGHT)
-    };
-    shown.expect("Failed to update window framebuffer");
+        show_picture(window, gpu, window_fb, fb_w, WINDOW_HEIGHT);
+    }
 }
 
 fn main() {
@@ -552,6 +619,13 @@ fn main() {
         window.set_cursor_visibility(false);
     }
 
+    // Declared after the window, so it is closed first.
+    let mut gpu = open_gpu(&window, &args);
+    if gpu.is_some() {
+        // The card draws any window size in full, so 4K needs no flag.
+        renderer.set_max_size(7680, 4320);
+    }
+
     // Immediately render and present the first frame so the window appears on screen right away!
     render_arcade_frame(
         &machine.bus.shared_ram,
@@ -564,6 +638,7 @@ fn main() {
     }
     show_frame(
         &mut window,
+        gpu.as_mut(),
         &machine,
         &arcade_fb,
         &mut window_fb,
@@ -576,6 +651,7 @@ fn main() {
         1.0 / 60.0,
         None,
         show_telemetry,
+        true,
     );
 
     #[cfg(windows)]
@@ -830,8 +906,10 @@ fn main() {
                 ));
             }
         }
+        let fresh = ticks > 0 || renderer.mode != before.0;
         show_frame(
             &mut window,
+            gpu.as_mut(),
             &machine,
             &arcade_fb,
             &mut window_fb,
@@ -844,6 +922,7 @@ fn main() {
             frame_dt,
             show_fps.then_some(counter_text.as_str()),
             show_telemetry,
+            fresh,
         );
         clock.wait_for_next_frame();
 

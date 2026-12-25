@@ -6,6 +6,8 @@
 //! pixel of the playfield becomes one column whose height says whether it is
 //! dirt, tunnel floor, sky band or a sprite. It needs no GPU libraries.
 
+use std::borrow::Cow;
+
 use crate::hardware::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
 use crate::scene::{
     Cell, PlayerView, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
@@ -438,12 +440,12 @@ pub struct Camera {
 }
 
 impl Camera {
-    fn basis(&self) -> ((f32, f32), (f32, f32)) {
+    pub fn basis(&self) -> ((f32, f32), (f32, f32)) {
         let (s, c) = self.yaw.sin_cos();
         ((s, -c), (c, s))
     }
 
-    fn focal(&self, w: usize) -> f32 {
+    pub fn focal(&self, w: usize) -> f32 {
         (w as f32 / 2.0) / (self.fov / 2.0).tan()
     }
 
@@ -504,6 +506,16 @@ pub enum Backdrop {
     Cave,
 }
 
+impl Backdrop {
+    /// Colours at the top and bottom of the picture.
+    pub fn colours(self) -> (u32, u32) {
+        match self {
+            Self::Sky => (0x1838A0, 0x90B8F0),
+            Self::Cave => (0x0A0604, 0x241810),
+        }
+    }
+}
+
 // --------------------------------------------------------------- rendering
 
 /// Front-to-back "voxel space" column renderer with face shading and fog.
@@ -530,11 +542,8 @@ pub fn render_heightfield(
     }
     let gradient: Vec<u32> = (0..h)
         .map(|y| {
-            let t = y as f32 / h as f32;
-            match backdrop {
-                Backdrop::Sky => mix_rgb(0x1838A0, 0x90B8F0, t),
-                Backdrop::Cave => mix_rgb(0x0A0604, 0x241810, t),
-            }
+            let (top, bottom) = backdrop.colours();
+            mix_rgb(top, bottom, y as f32 / h as f32)
         })
         .collect();
     let threads = std::thread::available_parallelism()
@@ -691,26 +700,46 @@ pub struct BillboardStyle {
     pub upright_player: bool,
 }
 
-/// Draws sprites as upright cut-outs facing the camera, depth-tested against
-/// the terrain. They stand on the tunnel floor, or on top of the dirt when
-/// they are inside it (ghosting eyes). `skip` leaves sprites out; messages
-/// are always left to `draw_messages`.
+/// A sprite placed on screen: an upright rectangle at one distance.
+pub struct Billboard<'a> {
+    pub image: Cow<'a, SpriteImage>,
+    /// Texture-pack picture of the same sprite, and its scale.
+    pub hd: Option<(&'a Vec<u32>, usize)>,
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    /// Distance to compare with the terrain.
+    pub near: f32,
+    /// True distance, for ordering sprites.
+    pub distance: f32,
+    pub fog: f32,
+}
+
+/// How much haze covers something `z` away, from 0 to 1.
+fn fog_amount(cam: &Camera, z: f32) -> f32 {
+    ((z - cam.fog_start) / (cam.far - cam.fog_start))
+        .max(0.0)
+        .powf(1.4)
+}
+
+/// Works out where sprites stand as upright cut-outs facing the camera. They
+/// stand on the tunnel floor, or on top of the dirt when they are inside it
+/// (ghosting eyes). `skip` leaves sprites out; messages are always left to
+/// `message_overlays`.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_billboards(
-    scene: &Scene,
+pub fn place_billboards<'a>(
+    scene: &'a Scene,
     hf: &Heightfield,
     cam: &Camera,
-    out: &mut [u32],
-    depth: &mut [f32],
     w: usize,
-    h: usize,
     style: &BillboardStyle,
-    skip: &dyn Fn(&SpriteImage) -> bool,
+    skip: &dyn Fn(usize) -> bool,
     offsets: &[(f32, f32)],
-    fog: u32,
-) {
+) -> Vec<Billboard<'a>> {
     let (f, r) = cam.basis();
     let focal = cam.focal(w);
+    let mut placed = Vec::new();
     for (index, spr) in scene.sprites.iter().enumerate() {
         let hd = scene.hd.as_ref().and_then(|art| {
             art.sprites
@@ -718,20 +747,19 @@ pub fn draw_billboards(
                 .and_then(|p| p.as_ref())
                 .map(|p| (p, art.k))
         });
-        if skip(spr) || spr.is_message() {
+        if skip(spr.slot) || spr.is_message() {
             continue;
         }
-        let stood_up;
-        let (spr, hd) = if style.upright_player && spr.slot == PLAYER_SPRITE {
-            stood_up = spr.upright_player();
+        let (image, hd) = if style.upright_player && spr.slot == PLAYER_SPRITE {
+            let stood_up = spr.upright_player();
             // A texture pack's picture still lies on its side, so only use
             // it when nothing was turned.
             let turned = stood_up.pixels != spr.pixels || stood_up.w != spr.w;
-            (&stood_up, if turned { None } else { hd })
+            (Cow::Owned(stood_up), if turned { None } else { hd })
         } else {
-            (spr, hd)
+            (Cow::Borrowed(spr), hd)
         };
-        let (cx, cy) = spr.center();
+        let (cx, cy) = image.center();
         // Between game ticks, ease from where the sprite was last tick.
         let (ox, oy) = offsets.get(index).copied().unwrap_or((0.0, 0.0));
         let (cx, cy) = (cx + ox, cy + oy);
@@ -745,15 +773,15 @@ pub fn draw_billboards(
             continue;
         }
         let lat = rel.0 * r.0 + rel.1 * r.1;
-        let scale = style.scale.min(style.max_height / spr.h.max(1) as f32);
-        let bw = spr.w as f32 * scale;
-        let bh = spr.h as f32 * scale;
+        let scale = style.scale.min(style.max_height / image.h.max(1) as f32);
+        let bw = image.w as f32 * scale;
+        let bh = image.h as f32 * scale;
         let base = if hf.terrain_height(cx, wy) >= hf.dirt * 0.5 {
             hf.dirt
         } else {
             0.0
         };
-        let sticks_out = spr.slot == PLAYER_SPRITE || spr.w > 16;
+        let sticks_out = image.slot == PLAYER_SPRITE || image.w > 16;
         let near = if style.over_dirt && sticks_out && base == 0.0 {
             zf - (hf.dirt * zf / cam.z.max(1.0) + 1.5).min(10.0)
         } else {
@@ -761,25 +789,47 @@ pub fn draw_billboards(
         };
         let px_per_unit = focal / zf;
         let left = w as f32 / 2.0 + (lat - bw / 2.0) * px_per_unit;
-        let right = left + bw * px_per_unit;
-        let top = cam.horizon + (cam.z - base - bh) * px_per_unit;
-        let bottom = cam.horizon + (cam.z - base) * px_per_unit;
-        let fog_t = ((zf - cam.fog_start) / (cam.far - cam.fog_start))
-            .max(0.0)
-            .powf(1.4);
+        placed.push(Billboard {
+            left,
+            right: left + bw * px_per_unit,
+            top: cam.horizon + (cam.z - base - bh) * px_per_unit,
+            bottom: cam.horizon + (cam.z - base) * px_per_unit,
+            near,
+            distance: zf,
+            fog: fog_amount(cam, zf),
+            image,
+            hd,
+        });
+    }
+    placed
+}
+
+/// Draws placed sprites, depth-tested against the terrain.
+fn draw_billboards(
+    placed: &[Billboard],
+    out: &mut [u32],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    fog: u32,
+) {
+    for b in placed {
+        let spr = &b.image;
+        let (left, right, top, bottom) = (b.left, b.right, b.top, b.bottom);
         let x_start = left.max(0.0) as usize;
         let x_end = (right.min(w as f32)).max(0.0) as usize;
         let y_start = top.max(0.0) as usize;
         let y_end = (bottom.min(h as f32)).max(0.0) as usize;
         for y in y_start..y_end {
-            let v = ((y as f32 + 0.5 - top) / (bottom - top) * spr.h as f32) as usize;
+            let vf = (y as f32 + 0.5 - top) / (bottom - top);
+            let v = (vf * spr.h as f32) as usize;
             if v >= spr.h {
                 continue;
             }
             for x in x_start..x_end {
                 let o = y * w + x;
                 let d = x * h + y;
-                if near >= depth[d] {
+                if b.near >= depth[d] {
                     continue;
                 }
                 let uf = (x as f32 + 0.5 - left) / (right - left);
@@ -788,12 +838,11 @@ pub fn draw_billboards(
                     continue;
                 }
                 let original = spr.pixels[v * spr.w + u];
-                let p = match hd {
+                let p = match b.hd {
                     // Packs leave eyes see-through too, so keep the filled ones.
                     Some(_) if original == EYE_BLACK => original,
                     Some((pixels, k)) => {
                         let (hw, hh) = (spr.w * k, spr.h * k);
-                        let vf = (y as f32 + 0.5 - top) / (bottom - top);
                         let hu = ((uf * hw as f32) as usize).min(hw - 1);
                         let hv = ((vf * hh as f32) as usize).min(hh - 1);
                         pixels[hv * hw + hu]
@@ -803,25 +852,28 @@ pub fn draw_billboards(
                 if p == 0 {
                     continue;
                 }
-                out[o] = mix_rgb(p & 0xFFFFFF, fog, fog_t);
-                depth[d] = zf;
+                out[o] = mix_rgb(p & 0xFFFFFF, fog, b.fog);
+                depth[d] = b.distance;
             }
         }
     }
 }
 
-/// Draws the pump hose along the ground from Dig Dug to its tip, for the
+/// One square of the pump hose on screen.
+pub struct HoseDot {
+    pub x: f32,
+    pub y: f32,
+    pub half: f32,
+    pub distance: f32,
+    pub rgb: u32,
+}
+
+/// Lays the pump hose along the ground from Dig Dug to its tip, for the
 /// third-person view (the arcade's hose pictures are flat and point sideways).
-fn draw_hose(
-    scene: &Scene,
-    cam: &Camera,
-    out: &mut [u32],
-    depth: &mut [f32],
-    w: usize,
-    h: usize,
-) {
+fn hose_dots(scene: &Scene, cam: &Camera, w: usize) -> Vec<HoseDot> {
+    let mut dots = Vec::new();
     let Some(pl) = scene.player.filter(|p| p.harpoon) else {
-        return;
+        return dots;
     };
     let reach = |s: &SpriteImage| {
         let (x, y) = s.center();
@@ -833,7 +885,7 @@ fn draw_hose(
         .filter(|s| HOSE_SLOTS.contains(&s.slot) && reach(s) < 80.0)
         .max_by(|a, b| reach(a).total_cmp(&reach(b)))
     else {
-        return;
+        return dots;
     };
     let (tx, ty) = tip.center();
     let (f, r) = cam.basis();
@@ -851,12 +903,26 @@ fn draw_hose(
         let px = focal / zf;
         let sx = w as f32 / 2.0 + (x * r.0 + y * r.1) * px;
         let sy = cam.horizon + (cam.z - 5.0) * px;
-        let half = (size * px / 2.0).max(1.0);
-        let rgb = if t > 0.94 { 0xFF0000 } else { 0xDEDEDE };
-        for yy in (sy - half).max(0.0) as usize..((sy + half).max(0.0) as usize).min(h) {
-            for xx in (sx - half).max(0.0) as usize..((sx + half).max(0.0) as usize).min(w) {
-                if zf < depth[xx * h + yy] {
-                    out[yy * w + xx] = rgb;
+        dots.push(HoseDot {
+            x: sx,
+            y: sy,
+            half: (size * px / 2.0).max(1.0),
+            distance: zf,
+            rgb: if t > 0.94 { 0xFF0000 } else { 0xDEDEDE },
+        });
+    }
+    dots
+}
+
+fn draw_hose(dots: &[HoseDot], out: &mut [u32], depth: &[f32], w: usize, h: usize) {
+    for d in dots {
+        let span = |c: f32, end: usize| {
+            (c - d.half).max(0.0) as usize..((c + d.half).max(0.0) as usize).min(end)
+        };
+        for yy in span(d.y, h) {
+            for xx in span(d.x, w) {
+                if d.distance < depth[xx * h + yy] {
+                    out[yy * w + xx] = d.rgb;
                 }
             }
         }
@@ -874,10 +940,57 @@ fn is_message_tile(scene: &Scene, x: usize, y: usize) -> bool {
         && ((rgb >> 16) & 0xFF).max((rgb >> 8) & 0xFF) > 0x60
 }
 
+/// Something flat drawn over the finished 3D picture, in screen pixels. Both
+/// the processor and the graphics card draw from the same list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    Fill { x: i32, y: i32, w: i32, h: i32, rgb: u32 },
+    /// Darkens what is behind to `keep` of its brightness.
+    Dim { x: i32, y: i32, w: i32, h: i32, keep: f32 },
+    /// The whole arcade picture.
+    Map { x: i32, y: i32, w: i32, h: i32 },
+    /// Letters from arcade rows `row..row + rows`, over a darkened band.
+    Strip { x: i32, y: i32, row: usize, rows: usize, scale: usize },
+}
+
+/// Lives row and below: plain black behind, so dark blue letters are kept.
+pub fn strip_on_black(row: usize) -> bool {
+    row >= FIELD_BOTTOM
+}
+
+/// Paints overlays on the processor.
+pub fn paint_overlays(list: &[Overlay], out: &mut [u32], w: usize, h: usize, arcade: &[u32]) {
+    for o in list {
+        match *o {
+            Overlay::Fill { x, y, w: rw, h: rh, rgb } => fill_rect(out, w, h, x, y, rw, rh, rgb),
+            Overlay::Dim { x, y, w: rw, h: rh, keep } => {
+                for yy in y.max(0)..(y + rh).min(h as i32) {
+                    for xx in x.max(0)..(x + rw).min(w as i32) {
+                        let p = &mut out[yy as usize * w + xx as usize];
+                        *p = scale_rgb(*p, keep);
+                    }
+                }
+            }
+            Overlay::Map { x, y, w: rw, h: rh } => {
+                for yy in y.max(0)..(y + rh).min(h as i32) {
+                    for xx in x.max(0)..(x + rw).min(w as i32) {
+                        let sx = (xx - x) as usize * W / rw as usize;
+                        let sy = (yy - y) as usize * H / rh as usize;
+                        out[yy as usize * w + xx as usize] = arcade[sy * W + sx] & 0xFFFFFF;
+                    }
+                }
+            }
+            Overlay::Strip { x, y, row, rows, scale } => {
+                draw_hud_strip(out, w, h, arcade, row..row + rows, x as usize, y as usize, scale)
+            }
+        }
+    }
+}
+
 /// Draws PLAYER 1, READY and GAME OVER near the top of the screen, clear of
 /// Dig Dug, where they can be read whatever the camera shows. `tiles` adds messages written
 /// with tiles.
-fn draw_messages(scene: &Scene, tiles: bool, out: &mut [u32], w: usize, h: usize) {
+fn message_overlays(scene: &Scene, tiles: bool, list: &mut Vec<Overlay>, w: usize, h: usize) {
     let mut dots: Vec<(i32, i32, u32)> = Vec::new();
     for s in scene.sprites.iter().filter(|s| s.is_message()) {
         for (i, p) in s.pixels.iter().enumerate().filter(|(_, p)| **p != 0) {
@@ -907,37 +1020,7 @@ fn draw_messages(scene: &Scene, tiles: bool, out: &mut [u32], w: usize, h: usize
         for &(x, y, rgb) in &dots {
             let rgb = if shadow { 0 } else { rgb };
             let (px, py) = (x0 + x * k + shift, y0 + (y - top) * k + shift);
-            fill_rect(out, w, h, px, py, k, k, rgb);
-        }
-    }
-}
-
-/// Copies the arcade frame into a corner box as a map, with a thin border.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_inset(
-    out: &mut [u32],
-    w: usize,
-    h: usize,
-    arcade: &[u32],
-    x0: usize,
-    y0: usize,
-    iw: usize,
-    ih: usize,
-) {
-    for y in 0..ih + 2 {
-        for x in 0..iw + 2 {
-            let (ox, oy) = (x0 + x, y0 + y);
-            if ox >= w || oy >= h {
-                continue;
-            }
-            let o = oy * w + ox;
-            if x == 0 || y == 0 || x == iw + 1 || y == ih + 1 {
-                out[o] = 0x606070;
-            } else {
-                let sx = (x - 1) * W / iw;
-                let sy = (y - 1) * H / ih;
-                out[o] = arcade[sy * W + sx] & 0xFFFFFF;
-            }
+            list.push(Overlay::Fill { x: px, y: py, w: k, h: k, rgb });
         }
     }
 }
@@ -945,7 +1028,7 @@ pub fn draw_inset(
 /// Copies arcade rows `rows` (score or lives/round text) to the screen at
 /// a whole-number `scale`, over a darkened band so it reads on any scene.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_hud_strip(
+fn draw_hud_strip(
     out: &mut [u32],
     w: usize,
     h: usize,
@@ -958,7 +1041,7 @@ pub fn draw_hud_strip(
     let sw = W * scale;
     let sh = rows.len() * scale;
     // The lives row sits on plain black, so its dark blue can be kept.
-    let on_black = rows.start >= FIELD_BOTTOM;
+    let on_black = strip_on_black(rows.start);
     for y in 0..sh {
         for x in 0..sw {
             let (ox, oy) = (x0 + x, y0 + y);
@@ -992,7 +1075,8 @@ fn fill_rect(out: &mut [u32], w: usize, h: usize, x0: i32, y0: i32, rw: i32, rh:
 }
 
 /// A simple pump held at the bottom of the first-person view.
-fn draw_pump_hud(out: &mut [u32], w: usize, h: usize, firing: bool, frame: u32) {
+fn pump_overlays(list: &mut Vec<Overlay>, w: usize, h: usize, firing: bool, frame: u32) {
+    let mut fill = |x, y, w, h, rgb| list.push(Overlay::Fill { x, y, w, h, rgb });
     let k = h as f32 / 540.0;
     let s = |v: f32| (v * k) as i32;
     let cx = w as i32 / 2;
@@ -1002,24 +1086,16 @@ fn draw_pump_hud(out: &mut [u32], w: usize, h: usize, firing: bool, frame: u32) 
         0
     };
     let base_y = h as i32 - s(90.0) + bob;
-    fill_rect(
-        out,
-        w,
-        h,
-        cx - s(46.0),
+    fill(cx - s(46.0),
         base_y + s(30.0),
         s(92.0),
         s(70.0),
         0x3060D0,
     ); // sleeve
-    fill_rect(out, w, h, cx - s(30.0), base_y, s(60.0), s(46.0), 0xC8C8D0); // pump body
-    fill_rect(out, w, h, cx - s(30.0), base_y, s(60.0), s(6.0), 0xF0F0F8);
+    fill(cx - s(30.0), base_y, s(60.0), s(46.0), 0xC8C8D0); // pump body
+    fill(cx - s(30.0), base_y, s(60.0), s(6.0), 0xF0F0F8);
     let nozzle_top = base_y - s(26.0);
-    fill_rect(
-        out,
-        w,
-        h,
-        cx - s(6.0),
+    fill(cx - s(6.0),
         nozzle_top,
         s(12.0),
         s(28.0),
@@ -1027,11 +1103,7 @@ fn draw_pump_hud(out: &mut [u32], w: usize, h: usize, firing: bool, frame: u32) 
     );
     if firing {
         let line_top = h as i32 / 2 + s(10.0);
-        fill_rect(
-            out,
-            w,
-            h,
-            cx - s(2.0),
+        fill(cx - s(2.0),
             line_top,
             s(4.0).max(2),
             nozzle_top - line_top,
@@ -1040,21 +1112,13 @@ fn draw_pump_hud(out: &mut [u32], w: usize, h: usize, firing: bool, frame: u32) 
     }
     // Aim mark.
     let t = s(2.0).max(2);
-    fill_rect(
-        out,
-        w,
-        h,
-        cx - t / 2,
+    fill(cx - t / 2,
         h as i32 / 2 - s(6.0),
         t,
         s(12.0),
         0xFFFFFF,
     );
-    fill_rect(
-        out,
-        w,
-        h,
-        cx - s(6.0),
+    fill(cx - s(6.0),
         h as i32 / 2 - t / 2,
         s(12.0),
         t,
@@ -1087,7 +1151,30 @@ fn glyph(c: char) -> [u8; 5] {
     }
 }
 
-/// Draws short text such as "240 FPS" with a dark box behind it.
+/// Short text such as "240 FPS" with a dark box behind it.
+pub fn counter_overlays(
+    list: &mut Vec<Overlay>,
+    text: &str,
+    x0: usize,
+    y0: usize,
+    scale: usize,
+    rgb: u32,
+) {
+    let (x0, y0, k) = (x0 as i32, y0 as i32, scale.max(1) as i32);
+    let cols = text.chars().count() as i32 * 4 + 1;
+    list.push(Overlay::Dim { x: x0, y: y0, w: cols * k, h: 7 * k, keep: 0.25 });
+    for (i, c) in text.chars().enumerate() {
+        for (row, bits) in glyph(c).iter().enumerate() {
+            for col in (0..3).filter(|col| bits & (4 >> col) != 0) {
+                let x = x0 + (1 + i as i32 * 4 + col) * k;
+                let y = y0 + (1 + row as i32) * k;
+                list.push(Overlay::Fill { x, y, w: k, h: k, rgb });
+            }
+        }
+    }
+}
+
+/// Draws `counter_overlays` straight onto a picture.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_counter(
     out: &mut [u32],
@@ -1099,35 +1186,9 @@ pub fn draw_counter(
     scale: usize,
     color: u32,
 ) {
-    let scale = scale.max(1);
-    let cols = text.chars().count() * 4 + 1;
-    for y in 0..7 * scale {
-        for x in 0..cols * scale {
-            let (ox, oy) = (x0 + x, y0 + y);
-            if ox < w && oy < h {
-                out[oy * w + ox] = scale_rgb(out[oy * w + ox], 0.25);
-            }
-        }
-    }
-    for (i, c) in text.chars().enumerate() {
-        let g = glyph(c);
-        for (row, bits) in g.iter().enumerate() {
-            for col in 0..3 {
-                if bits & (4 >> col) == 0 {
-                    continue;
-                }
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        let ox = x0 + (1 + i * 4 + col) * scale + dx;
-                        let oy = y0 + (1 + row) * scale + dy;
-                        if ox < w && oy < h {
-                            out[oy * w + ox] = color;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut list = Vec::new();
+    counter_overlays(&mut list, text, x0, y0, scale, color);
+    paint_overlays(&list, out, w, h, &[]);
 }
 
 // ----------------------------------------------------------- between ticks
@@ -1208,6 +1269,22 @@ pub struct ModeRenderer {
     /// The overview's terrain only changes on game ticks and while orbiting,
     /// so frames in between reuse it and redraw just the characters.
     terrain_cache: Option<TerrainCache>,
+    /// The scene update and mode the terrain was last built for.
+    built: Option<(u64, ViewMode)>,
+}
+
+/// Everything one 3D frame shows, for either renderer. Overlays go on top.
+pub struct Plan<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub cam: Camera,
+    pub backdrop: Backdrop,
+    pub fog: u32,
+    pub hose: Vec<HoseDot>,
+    pub sprites: Vec<Billboard<'a>>,
+    pub overlays: Vec<Overlay>,
+    /// The terrain was rebuilt since the last frame.
+    pub terrain_changed: bool,
 }
 
 struct TerrainCache {
@@ -1237,6 +1314,7 @@ impl ModeRenderer {
             frame_dt: 1.0 / 60.0,
             eased_player: None,
             terrain_cache: None,
+            built: None,
         }
     }
 
@@ -1312,16 +1390,21 @@ impl ModeRenderer {
         (pos, jumped)
     }
 
-    fn draw_overlays(&self, out: &mut [u32], w: usize, h: usize, arcade: &[u32]) {
+    /// Score, lives and map.
+    fn hud_overlays(&self, list: &mut Vec<Overlay>, w: usize, h: usize) {
         let k = (h / 360).max(1);
         // Score along the top, lives and round along the bottom-left.
-        draw_hud_strip(out, w, h, arcade, 0..FIELD_TOP, 8, 8, k);
-        let bottom_y = h.saturating_sub(FIELD_TOP * k + 8);
-        draw_hud_strip(out, w, h, arcade, (H - FIELD_TOP)..H, 8, bottom_y, k);
+        let bottom_y = h.saturating_sub(FIELD_TOP * k + 8) as i32;
+        for (y, row) in [(8, 0), (bottom_y, H - FIELD_TOP)] {
+            list.push(Overlay::Strip { x: 8, y, row, rows: FIELD_TOP, scale: k });
+        }
         if self.show_map {
             let ih = h * 193 / 540;
             let iw = ih * W / H;
-            draw_inset(out, w, h, arcade, w.saturating_sub(iw + 10), 8, iw, ih);
+            let (x, y) = (w.saturating_sub(iw + 10) as i32, 8);
+            let (iw, ih) = (iw as i32, ih as i32);
+            list.push(Overlay::Fill { x, y, w: iw + 2, h: ih + 2, rgb: 0x606070 });
+            list.push(Overlay::Map { x: x + 1, y: y + 1, w: iw, h: ih });
         }
     }
 
@@ -1345,19 +1428,17 @@ impl ModeRenderer {
         self.render_between(scene, None, 1.0, 1.0 / 60.0, arcade, out)
     }
 
-    /// Like `render`, for a frame drawn `alpha` (0 to 1) of the way from the
-    /// previous tick (`prev`) to the scene's tick, `frame_dt` seconds after
-    /// the last drawn frame. The 3D views ease the player, camera and
-    /// characters between the two ticks; the 2D views show the tick as is.
-    pub fn render_between(
+    /// Moves the camera and works out everything one 3D frame shows.
+    /// `frame_dt` is the time since the last drawn frame. With `reuse`, the
+    /// terrain is only rebuilt after `scene` was updated.
+    fn plan<'a>(
         &mut self,
-        scene: &Scene,
+        scene: &'a Scene,
         prev: Option<&Motion>,
         alpha: f32,
         frame_dt: f32,
-        arcade: &[u32],
-        out: &mut [u32],
-    ) -> (usize, usize) {
+        reuse: bool,
+    ) -> Plan<'a> {
         self.frame_dt = frame_dt.clamp(0.0, 0.25);
         self.clock = (self.clock + self.frame_dt * 60.0) % 6000.0;
         let alpha = alpha.clamp(0.0, 1.0);
@@ -1390,184 +1471,196 @@ impl ModeRenderer {
             p
         });
         self.eased_player = eased_player;
-        let (w, h) = self.frame_size();
-        if self.depth.len() < w * h {
-            self.depth.resize(w * h, f32::INFINITY);
-        }
+        let (w, h) = self.size;
+        let mode = self.mode;
         // The title screens keep their big letters as part of the 3D ground.
-        let on_screen_text = scene.bg_enabled && (scene.in_game || self.mode != ViewMode::Voxel);
+        let on_screen_text = scene.bg_enabled && (scene.in_game || mode != ViewMode::Voxel);
         self.hf.hide_text = on_screen_text;
+        let first_person = mode == ViewMode::FirstPerson;
+        let chase = mode == ViewMode::ThirdPerson;
+        let built = Some((scene.generation, mode));
+        let terrain_changed = !reuse || self.built != built;
+        if terrain_changed {
+            // Rocks fall between ticks too, but in the voxel views they are
+            // part of the terrain, so they move once per tick.
+            let dirt = if first_person { DIRT_HEIGHT } else { VOXEL_DIRT_HEIGHT };
+            self.hf.build(scene, !first_person, dirt);
+            if let (true, Some(pl)) = (first_person, scene.player) {
+                let wy = pl.cy - FIELD_TOP as f32;
+                self.hf.clear_around(pl.cx, wy, 7.0);
+                self.hf.cut_ahead(pl.cx, wy, yaw_for_facing(pl.facing));
+            }
+            self.built = built;
+        }
+        let (cam, backdrop, fog, style);
+        if first_person {
+            let (p, jumped) = self.track_player(0.4);
+            cam = Camera {
+                x: p.0,
+                y: p.1,
+                z: EYE_HEIGHT,
+                yaw: self.track_yaw(scene, jumped, 0.22),
+                horizon: h as f32 / 2.0,
+                fov: 1.35,
+                far: 170.0,
+                fog_start: 10.0,
+            };
+            let on_surface = p.1 + (FIELD_TOP as f32) < SKY_BOTTOM as f32;
+            (backdrop, fog) = if on_surface || !scene.bg_enabled {
+                (Backdrop::Sky, 0x5070A0)
+            } else {
+                (Backdrop::Cave, 0x0C0806)
+            };
+            style = BillboardStyle {
+                scale: BILLBOARD_SCALE,
+                max_height: 13.0,
+                over_dirt: false,
+                upright_player: false,
+            };
+        } else {
+            cam = match self.voxel_camera {
+                _ if chase => {
+                    let (p, jumped) = self.track_player(0.25);
+                    let yaw = self.track_yaw(scene, jumped, 0.12);
+                    let zoom = self.chase_zoom.step(self.frame_dt);
+                    // Look a little ahead of him, and from higher up as
+                    // the camera pulls away.
+                    let ahead = 14.0 * zoom;
+                    let target = (p.0 + yaw.sin() * ahead, p.1 - yaw.cos() * ahead);
+                    let (dist, height) = (94.0 * zoom, 46.0 * zoom.powf(1.2));
+                    Camera::looking_at(target, yaw, dist, height, 1.1, w, h)
+                }
+                VoxelCamera::Overview => {
+                    self.smooth_pos = None;
+                    let target = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.62);
+                    Camera::looking_at(target, self.orbit_yaw, 520.0, 420.0, 0.72, w, h)
+                }
+                VoxelCamera::Follow => {
+                    let (p, _) = self.track_player(0.25);
+                    let zoom = self.follow_zoom.step(self.frame_dt);
+                    // Drift toward the middle of the field when far out,
+                    // so the view isn't half empty near the edges.
+                    let t = ((zoom - 1.0) / (Zoom::MAX - 1.0)).clamp(0.0, 1.0) * 0.8;
+                    let mid = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.55);
+                    let target = (p.0 + (mid.0 - p.0) * t, p.1 + (mid.1 - p.1) * t);
+                    let (dist, height) = (120.0 * zoom, 95.0 * zoom);
+                    Camera::looking_at(target, self.orbit_yaw, dist, height, 1.0, w, h)
+                }
+            };
+            (backdrop, fog) = (Backdrop::Sky, 0x90B0D8);
+            // Characters stand up as cut-outs; rocks stay as raised blocks.
+            style = BillboardStyle {
+                scale: 1.0,
+                max_height: 22.0,
+                over_dirt: true,
+                upright_player: chase,
+            };
+        }
+        // In first person the pump line replaces the arcade's flat hose.
+        // Everything else ahead, above all Fygar's fire, must stay visible.
+        let skip = |slot: usize| match mode {
+            ViewMode::FirstPerson => slot == PLAYER_SPRITE || HOSE_SLOTS.contains(&slot),
+            ViewMode::ThirdPerson => ROCK_SLOTS.contains(&slot) || HOSE_SLOTS.contains(&slot),
+            _ => ROCK_SLOTS.contains(&slot),
+        };
+        let sprites = place_billboards(scene, &self.hf, &cam, w, &style, &skip, &offsets);
+        let mut overlays = Vec::new();
+        if first_person {
+            let firing = scene.player.is_some_and(|pl| pl.harpoon);
+            pump_overlays(&mut overlays, w, h, firing, self.clock as u32);
+        }
+        message_overlays(scene, on_screen_text, &mut overlays, w, h);
+        self.hud_overlays(&mut overlays, w, h);
+        Plan {
+            width: w,
+            height: h,
+            hose: if chase { hose_dots(scene, &cam, w) } else { Vec::new() },
+            cam,
+            backdrop,
+            fog,
+            sprites,
+            overlays,
+            terrain_changed,
+        }
+    }
+
+    /// The next 3D frame for the graphics card: the terrain and what to draw
+    /// on it. The current mode must be a 3D one.
+    pub fn plan_for_gpu<'a>(
+        &mut self,
+        scene: &'a Scene,
+        prev: Option<&Motion>,
+        alpha: f32,
+        frame_dt: f32,
+    ) -> (&Heightfield, Plan<'a>) {
+        let plan = self.plan(scene, prev, alpha, frame_dt, true);
+        (&self.hf, plan)
+    }
+
+    /// Like `render`, for a frame drawn `alpha` (0 to 1) of the way from the
+    /// previous tick (`prev`) to the scene's tick, `frame_dt` seconds after
+    /// the last drawn frame. The 3D views ease the player, camera and
+    /// characters between the two ticks; the 2D views show the tick as is.
+    pub fn render_between(
+        &mut self,
+        scene: &Scene,
+        prev: Option<&Motion>,
+        alpha: f32,
+        frame_dt: f32,
+        arcade: &[u32],
+        out: &mut [u32],
+    ) -> (usize, usize) {
+        let (w, h) = self.frame_size();
         match self.mode {
             ViewMode::Classic => {
                 for (o, a) in out[..W * H].iter_mut().zip(arcade) {
                     *o = a & 0xFFFFFF;
                 }
+                return (w, h);
             }
-            ViewMode::Widescreen => render_widescreen(scene, arcade, out),
-            ViewMode::Voxel | ViewMode::ThirdPerson => {
-                // Rocks fall between ticks too, but they are part of the
-                // terrain, so they move once per tick.
-                self.hf.build(scene, true, VOXEL_DIRT_HEIGHT);
-                let chase = self.mode == ViewMode::ThirdPerson;
-                let cam = match self.voxel_camera {
-                    _ if chase => {
-                        let (p, jumped) = self.track_player(0.25);
-                        let yaw = self.track_yaw(scene, jumped, 0.12);
-                        let zoom = self.chase_zoom.step(self.frame_dt);
-                        // Look a little ahead of him, and from higher up as
-                        // the camera pulls away.
-                        let ahead = 14.0 * zoom;
-                        let target = (p.0 + yaw.sin() * ahead, p.1 - yaw.cos() * ahead);
-                        let (dist, height) = (94.0 * zoom, 46.0 * zoom.powf(1.2));
-                        Camera::looking_at(target, yaw, dist, height, 1.1, w, h)
-                    }
-                    VoxelCamera::Overview => {
-                        self.smooth_pos = None;
-                        let target = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.62);
-                        Camera::looking_at(target, self.orbit_yaw, 520.0, 420.0, 0.72, w, h)
-                    }
-                    VoxelCamera::Follow => {
-                        let (p, _) = self.track_player(0.25);
-                        let zoom = self.follow_zoom.step(self.frame_dt);
-                        // Drift toward the middle of the field when far out,
-                        // so the view isn't half empty near the edges.
-                        let t = ((zoom - 1.0) / (Zoom::MAX - 1.0)).clamp(0.0, 1.0) * 0.8;
-                        let mid = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.55);
-                        let target = (p.0 + (mid.0 - p.0) * t, p.1 + (mid.1 - p.1) * t);
-                        let (dist, height) = (120.0 * zoom, 95.0 * zoom);
-                        Camera::looking_at(target, self.orbit_yaw, dist, height, 1.0, w, h)
-                    }
-                };
-                let fog = 0x90B0D8;
-                // Keyed on the terrain itself, not the tick: walking through
-                // dug tunnels leaves it unchanged, so most frames reuse it.
-                let key = (self.hf.fingerprint(), self.orbit_yaw.to_bits(), w, h);
-                let still = !chase && self.voxel_camera == VoxelCamera::Overview;
-                let cached = still
-                    && self.terrain_cache.as_ref().is_some_and(|c| c.key == key);
-                if cached {
-                    let c = self.terrain_cache.as_ref().unwrap();
-                    out[..w * h].copy_from_slice(&c.colour);
-                    self.depth[..w * h].copy_from_slice(&c.depth);
-                } else {
-                    render_heightfield(
-                        &self.hf,
-                        &cam,
-                        out,
-                        &mut self.scratch,
-                        &mut self.depth,
-                        w,
-                        h,
-                        Backdrop::Sky,
-                        fog,
-                    );
-                    if still {
-                        let c = self.terrain_cache.get_or_insert_with(|| TerrainCache {
-                            key,
-                            colour: Vec::new(),
-                            depth: Vec::new(),
-                        });
-                        c.key = key;
-                        c.colour.clear();
-                        c.colour.extend_from_slice(&out[..w * h]);
-                        c.depth.clear();
-                        c.depth.extend_from_slice(&self.depth[..w * h]);
-                    }
-                }
-                // Characters stand up as cut-outs; rocks stay as raised blocks.
-                let style = BillboardStyle {
-                    scale: 1.0,
-                    max_height: 22.0,
-                    over_dirt: true,
-                    upright_player: chase,
-                };
-                if chase {
-                    draw_hose(scene, &cam, out, &mut self.depth, w, h);
-                }
-                let skip = |s: &SpriteImage| {
-                    ROCK_SLOTS.contains(&s.slot) || (chase && HOSE_SLOTS.contains(&s.slot))
-                };
-                draw_billboards(
-                    scene,
-                    &self.hf,
-                    &cam,
-                    out,
-                    &mut self.depth,
-                    w,
-                    h,
-                    &style,
-                    &skip,
-                    &offsets,
-                    fog,
-                );
-                draw_messages(scene, on_screen_text, out, w, h);
-                self.draw_overlays(out, w, h, arcade);
+            ViewMode::Widescreen => {
+                render_widescreen(scene, arcade, out);
+                return (w, h);
             }
-            ViewMode::FirstPerson => {
-                self.hf.build(scene, false, DIRT_HEIGHT);
-                let (p, jumped) = self.track_player(0.4);
-                if let Some(pl) = scene.player {
-                    let wy = pl.cy - FIELD_TOP as f32;
-                    self.hf.clear_around(pl.cx, wy, 7.0);
-                    self.hf.cut_ahead(pl.cx, wy, yaw_for_facing(pl.facing));
-                }
-                let yaw = self.track_yaw(scene, jumped, 0.22);
-                let cam = Camera {
-                    x: p.0,
-                    y: p.1,
-                    z: EYE_HEIGHT,
-                    yaw,
-                    horizon: h as f32 / 2.0,
-                    fov: 1.35,
-                    far: 170.0,
-                    fog_start: 10.0,
-                };
-                let on_surface = p.1 + (FIELD_TOP as f32) < SKY_BOTTOM as f32;
-                let (backdrop, fog) = if on_surface || !scene.bg_enabled {
-                    (Backdrop::Sky, 0x5070A0)
-                } else {
-                    (Backdrop::Cave, 0x0C0806)
-                };
+            _ => {}
+        }
+        let plan = self.plan(scene, prev, alpha, frame_dt, false);
+        if self.depth.len() < w * h {
+            self.depth.resize(w * h, f32::INFINITY);
+        }
+        // Keyed on the terrain itself, not the tick: walking through dug
+        // tunnels leaves it unchanged, so most whole-field frames reuse it.
+        let still = self.mode == ViewMode::Voxel && self.voxel_camera == VoxelCamera::Overview;
+        let key = (self.hf.fingerprint(), self.orbit_yaw.to_bits(), w, h);
+        match self.terrain_cache.as_ref().filter(|c| still && c.key == key) {
+            Some(c) => {
+                out[..w * h].copy_from_slice(&c.colour);
+                self.depth[..w * h].copy_from_slice(&c.depth);
+            }
+            None => {
                 render_heightfield(
                     &self.hf,
-                    &cam,
+                    &plan.cam,
                     out,
                     &mut self.scratch,
                     &mut self.depth,
                     w,
                     h,
-                    backdrop,
-                    fog,
+                    plan.backdrop,
+                    plan.fog,
                 );
-                let firing = scene.player.map(|pl| pl.harpoon).unwrap_or(false);
-                // The pump line replaces the arcade's flat hose. Everything
-                // else ahead, above all Fygar's fire, must stay visible.
-                let skip =
-                    |s: &SpriteImage| s.slot == PLAYER_SPRITE || HOSE_SLOTS.contains(&s.slot);
-                let style = BillboardStyle {
-                    scale: BILLBOARD_SCALE,
-                    max_height: 13.0,
-                    over_dirt: false,
-                    upright_player: false,
-                };
-                draw_billboards(
-                    scene,
-                    &self.hf,
-                    &cam,
-                    out,
-                    &mut self.depth,
-                    w,
-                    h,
-                    &style,
-                    &skip,
-                    &offsets,
-                    fog,
-                );
-                draw_pump_hud(out, w, h, firing, self.clock as u32);
-                draw_messages(scene, on_screen_text, out, w, h);
-                self.draw_overlays(out, w, h, arcade);
+                if still {
+                    self.terrain_cache = Some(TerrainCache {
+                        key,
+                        colour: out[..w * h].to_vec(),
+                        depth: self.depth[..w * h].to_vec(),
+                    });
+                }
             }
         }
+        draw_hose(&plan.hose, out, &self.depth, w, h);
+        draw_billboards(&plan.sprites, out, &mut self.depth, w, h, plan.fog);
+        paint_overlays(&plan.overlays, out, w, h, arcade);
         (w, h)
     }
 }

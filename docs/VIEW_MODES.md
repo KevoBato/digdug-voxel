@@ -113,8 +113,15 @@ cargo run --locked --release --bin digdug -- --texture-pack packs\scale4x --mode
 cargo run --locked --release --bin digdug -- --texture-pack packs\scale4x --snapshot-modes
 ```
 
-The 3D views draw at the window size up to 1920x1080. Add `--3d-4k` to allow
-up to 3840x2160; the CPU renderer is several times slower there.
+## Graphics card
+
+On Windows the game draws with the graphics card (OpenGL 3.3), at the window's
+full size, 4K included. It prints the card's name when it starts. The terrain
+is a mesh rebuilt only when it changes; pixels are never smoothed.
+
+`--cpu` draws on the processor instead, which also happens by itself where no
+suitable driver is found. There the 3D views stop at 1920x1080 unless
+`--3d-4k` allows up to 3840x2160.
 
 ## Frame rate
 
