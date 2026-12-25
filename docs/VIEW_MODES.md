@@ -1,0 +1,93 @@
+# Dig Dug: widescreen, voxel 3D and first-person modes (prototype)
+
+Built on top of the Rust Dig Dug decomp (github.com/Suspence00/digdug-decomp,
+commit 447efad5). Gameplay is still the decomp's own translated game code;
+the new modes only read the game's memory and draw it differently.
+No new libraries were added, so `Cargo.lock` is unchanged.
+
+## What's here
+
+- Branch `voxel-modes` of this repo, on top of `voxel`.
+
+## Build and run on Windows
+
+Needs Rust (MSVC) and your own Dig Dug Rev 2 ROMs in `roms\extracted\`
+(or `digdug.zip` next to the program), same as the original project.
+
+
+Then:
+
+```powershell
+cargo test --locked --release
+cargo run --locked --release --bin digdug -- --mode voxel --fullscreen
+```
+
+Other ways to start:
+
+```powershell
+cargo run --locked --release --bin digdug                 # classic, as before
+cargo run --locked --release --bin digdug -- --mode wide  # widescreen 2D
+cargo run --locked --release --bin digdug -- --mode fp    # first-person
+```
+
+Check the modes with real ROMs without opening a window (saves PNGs to `screenshots\`):
+
+```powershell
+cargo run --locked --release --bin digdug -- --snapshot-modes
+```
+
+Preview the renderers with no ROMs at all:
+
+```powershell
+cargo run --locked --release --bin mode_preview
+```
+
+## Keys
+
+All the original keys still work (5 coin, 1 start, arrows/WASD, Space pump, R reset, Esc quit).
+
+| Key | What it does |
+| --- | --- |
+| F1 | Classic arcade view (Tab inspector works here only) |
+| F2 | Widescreen 2D at the window size, dirt art continued to the sides |
+| F3 | Voxel 3D diorama |
+| F4 | First-person from Dig Dug's eyes |
+| F5 | Voxel camera: whole field or follow Dig Dug |
+| Q / E | Turn the voxel camera around the field |
+| M | Map of the original screen in the corner (3D modes) |
+| T | First-person controls: turn-style or screen-direction |
+| --fullscreen | Borderless fullscreen at the monitor size (from the voxel branch) |
+
+First-person turn controls: Up = walk forward, Down = turn around, Left/Right =
+turn. Hold a turn key until Dig Dug reaches the next grid line, just like the
+arcade joystick.
+
+## How it works
+
+- `src/scene.rs` turns each frame's memory into layers: per-pixel dirt colour,
+  tunnel/dirt/sky/text classes from the tile codes (7F solid, 0C open, 00-0B
+  tunnel edges), every sprite as a small image, and Dig Dug's position
+  ($98A2/$98A3, drawn at x-16, y+16) and facing ($85AE).
+- `src/modes.rs` draws the modes. The 3D views use a CPU height-field
+  ("voxel space") renderer: each arcade pixel of the field is a column, tall
+  for dirt, flat for tunnels, raised for sprites. First-person draws enemies
+  as upright cut-outs with depth testing.
+- Everything runs on the CPU into the existing minifb window, which stretches
+  the 16:9 picture to fill the window or screen.
+
+## Not tested yet
+
+- Nothing has run with real ROMs or on Windows yet. The tile classes, the
+  sprite slot used for Dig Dug and the 40-pixel sky band are taken from the
+  decomp's code and a real-ROM memory check, but the pictures in `previews/`
+  come from a fake level.
+- Fullscreen was compile-checked for Windows only, not run.
+- The game window loop was compile-checked, not run (no ROMs here).
+
+## Where this goes next
+
+The CPU renderer proves the idea and needs nothing extra installed. For real
+cube voxels with lighting, smooth camera angles and higher resolutions, the
+next step is a GPU renderer with wgpu (plus winit for the window), fed by the
+same `Scene`. Suggested order: check these modes with real ROMs, tune the
+first-person controls, then move the 3D views to wgpu.

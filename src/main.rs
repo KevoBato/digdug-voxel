@@ -7,12 +7,136 @@ use digdug_re::hardware::{
     DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
     INPUT_START2, INPUT_UP,
 };
+use digdug_re::modes::{ModeRenderer, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W};
 use digdug_re::rom::DigDugRoms;
+use digdug_re::scene::Scene;
 use digdug_re::video::{
     render_arcade_frame, render_workbench_window, save_png, ARCADE_HEIGHT, ARCADE_WIDTH,
     ARCADE_WINDOW_WIDTH, TELEMETRY_WINDOW_WIDTH, WINDOW_HEIGHT,
 };
 use minifb::{Key, KeyRepeat, Window, WindowOptions};
+
+const KEY_HELP: &str =
+    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [Q/E] Orbit  [M] Map";
+
+fn window_title(renderer: &ModeRenderer) -> String {
+    let extra = match renderer.mode {
+        ViewMode::Voxel => format!(" ({:?} camera)", renderer.voxel_camera),
+        ViewMode::FirstPerson if renderer.relative_controls => {
+            " (turn controls, [T] to switch)".to_string()
+        }
+        ViewMode::FirstPerson => " (screen-direction controls, [T] to switch)".to_string(),
+        _ => String::new(),
+    };
+    format!(
+        "Dig Dug  -  {}{}  -  [5] Coin  [1] Start  {}",
+        renderer.mode.label(),
+        extra,
+        KEY_HELP
+    )
+}
+
+/// Plays a short scripted game and saves a PNG of every view mode, so the
+/// new modes can be checked with real ROMs without a window.
+fn snapshot_modes(machine: &mut DigDugMachine) {
+    let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
+    let mut scene = Scene::new();
+    let mut wide = WidePresenter::new(false);
+    let mut out = vec![0u32; VIEW3D_W * VIEW3D_H];
+    let dir = Path::new("screenshots");
+    std::fs::create_dir_all(dir).expect("create screenshots folder");
+    // Inputs follow the headless test: coin, start, then dig right and down.
+    let shots = [520usize, 600, 660, 760];
+    for f in 0..=*shots.last().unwrap() {
+        machine.bus.buttons = match f {
+            5..=10 => INPUT_COIN,
+            25..=30 => INPUT_START1,
+            535..=575 => INPUT_RIGHT,
+            580..=600 => INPUT_FIRE,
+            615..=700 => INPUT_DOWN,
+            701..=720 => INPUT_FIRE,
+            _ => 0,
+        };
+        machine.run_frame();
+        if !shots.contains(&f) {
+            continue;
+        }
+        render_arcade_frame(
+            &machine.bus.shared_ram,
+            machine.bus.video_latch,
+            &machine.bus.roms,
+            &mut arcade_fb,
+        );
+        scene.update(
+            &machine.bus.shared_ram,
+            machine.bus.video_latch,
+            &machine.bus.roms,
+        );
+        let wide_frame = wide.present(machine, &arcade_fb, VIEW3D_W, VIEW3D_H);
+        save_png(
+            &dir.join(format!("frame{f}_widescreen.png")),
+            wide_frame,
+            VIEW3D_W,
+            VIEW3D_H,
+        )
+        .expect("write screenshot");
+        let views: [(&str, ViewMode, VoxelCamera); 4] = [
+            ("classic", ViewMode::Classic, VoxelCamera::Overview),
+            ("voxel_overview", ViewMode::Voxel, VoxelCamera::Overview),
+            ("voxel_follow", ViewMode::Voxel, VoxelCamera::Follow),
+            ("first_person", ViewMode::FirstPerson, VoxelCamera::Overview),
+        ];
+        for (name, mode, cam) in views {
+            let mut r = ModeRenderer::new(mode);
+            r.voxel_camera = cam;
+            let (w, h) = r.render(&scene, &arcade_fb[..], &mut out);
+            save_png(
+                &dir.join(format!("frame{f}_{name}.png")),
+                &out[..w * h],
+                w,
+                h,
+            )
+            .expect("write screenshot");
+        }
+        println!(
+            "  frame {f}: in_game={} player={:?} sprites={}",
+            scene.in_game,
+            scene.player,
+            scene.sprites.len()
+        );
+    }
+    println!("Saved view-mode screenshots to {}", dir.display());
+}
+
+/// Draws the frame in the current view mode.
+#[allow(clippy::too_many_arguments)]
+fn show_frame(
+    window: &mut Window,
+    machine: &DigDugMachine,
+    arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
+    window_fb: &mut [u32],
+    wide: &mut WidePresenter,
+    renderer: &mut ModeRenderer,
+    scene: &mut Scene,
+    mode_fb: &mut [u32],
+    show_telemetry: bool,
+) {
+    match renderer.mode {
+        ViewMode::Classic => present(window, machine, arcade_fb, window_fb, None, show_telemetry),
+        ViewMode::Widescreen => present(window, machine, arcade_fb, window_fb, Some(wide), false),
+        ViewMode::Voxel | ViewMode::FirstPerson => {
+            scene.update(
+                &machine.bus.shared_ram,
+                machine.bus.video_latch,
+                &machine.bus.roms,
+            );
+            let (w, h) = renderer.render(scene, &arcade_fb[..], mode_fb);
+            window
+                .update_with_buffer(&mode_fb[..w * h], w, h)
+                .expect("Failed to update window framebuffer");
+        }
+    }
+}
 
 fn show_rom_error_and_exit(err: &str) -> ! {
     let msg = format!(
@@ -82,6 +206,27 @@ fn main() {
     let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut window_fb = vec![0u32; TELEMETRY_WINDOW_WIDTH * WINDOW_HEIGHT];
     let mut show_telemetry = false;
+
+    if args.iter().any(|a| a == "--snapshot-modes") {
+        snapshot_modes(&mut machine);
+        return;
+    }
+
+    // --fullscreen or --window-size start in the widescreen view, as before.
+    let mut mode = if display.widescreen() {
+        ViewMode::Widescreen
+    } else {
+        ViewMode::Classic
+    };
+    if let Some(i) = args.iter().position(|a| a == "--mode") {
+        match args.get(i + 1).and_then(|m| ViewMode::parse(m)) {
+            Some(m) => mode = m,
+            None => {
+                eprintln!("digdug: --mode needs classic, wide, voxel or fp");
+                std::process::exit(64);
+            }
+        }
+    }
 
     // Optional automated headless verification mode (`cargo run --release --bin digdug -- --headless-test`)
     if args.iter().any(|a| a == "--headless-test") {
@@ -172,10 +317,7 @@ fn main() {
             machine.cpus[1].pc,
             machine.cpus[2].pc
         );
-        println!(
-            "  Subroutine calls: {}",
-            machine.decomp.total_rust_calls,
-        );
+        println!("  Subroutine calls: {}", machine.decomp.total_rust_calls,);
         println!(
             "  Call breakdown -> RST $08/$10: {}, harpoon_inflate_pop: {}, rock_physics: {}, ghost_dig_ai: {}, bcd_score_1up: {}, dirt_init: {}, hud_lives: {}, round_adv: {}, monster_spd: {}, wsg_snd: {}",
             machine.decomp.rst_table_calls,
@@ -218,9 +360,17 @@ fn main() {
     let (window_w, window_h) = if display.fullscreen {
         monitor_size()
     } else {
-        display.window_size.unwrap_or((ARCADE_WINDOW_WIDTH, WINDOW_HEIGHT))
+        display.window_size.unwrap_or(if mode == ViewMode::Classic {
+            (ARCADE_WINDOW_WIDTH, WINDOW_HEIGHT)
+        } else {
+            (1280, 720)
+        })
     };
-    let mut wide = display.widescreen().then(|| WidePresenter::new(display.integer_scale));
+    let mut wide = WidePresenter::new(display.integer_scale);
+    let mut renderer = ModeRenderer::new(mode);
+    let mut scene = Scene::new();
+    let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];
+    let mut relative = RelativeControls::default();
 
     println!(
         "[1/3] ({:?}) Opening Arcade Window ({}x{})...",
@@ -237,7 +387,12 @@ fn main() {
             SM_CYSCREEN,
         };
         let fg_hwnd = GetForegroundWindow();
-        let mut fg_rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut fg_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if !fg_hwnd.is_null() {
             GetWindowRect(fg_hwnd, &mut fg_rect);
         }
@@ -263,7 +418,7 @@ fn main() {
     };
 
     let mut window = Window::new(
-        "Dig Dug  —  [5/C] Coin   [1/Enter] 1P   [2] 2P   [Arrows/WASD] Move   [Space/Z] Pump   [R] Reset   [Tab] Info",
+        &window_title(&renderer),
         window_w,
         window_h,
         WindowOptions {
@@ -291,7 +446,17 @@ fn main() {
         &machine.bus.roms,
         &mut arcade_fb,
     );
-    present(&mut window, &machine, &arcade_fb, &mut window_fb, wide.as_mut(), show_telemetry);
+    show_frame(
+        &mut window,
+        &machine,
+        &arcade_fb,
+        &mut window_fb,
+        &mut wide,
+        &mut renderer,
+        &mut scene,
+        &mut mode_fb,
+        show_telemetry,
+    );
 
     #[cfg(windows)]
     unsafe {
@@ -310,7 +475,10 @@ fn main() {
         }
     }
 
-    println!("[2/3] ({:?}) Starting Background Namco WSG Audio Thread...", t0.elapsed());
+    println!(
+        "[2/3] ({:?}) Starting Background Namco WSG Audio Thread...",
+        t0.elapsed()
+    );
     let mut audio = NamcoWsgAudio::new();
     let test_window_frames = args.iter().any(|a| a == "--test-window");
     let mut loop_frames = 0u32;
@@ -321,8 +489,57 @@ fn main() {
     );
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
-        // Toggle Live Rust Telemetry drawer on [Tab]
-        if wide.is_none() && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+        // View modes
+        let before = (
+            renderer.mode,
+            renderer.voxel_camera,
+            renderer.relative_controls,
+        );
+        for (key, m) in [
+            (Key::F1, ViewMode::Classic),
+            (Key::F2, ViewMode::Widescreen),
+            (Key::F3, ViewMode::Voxel),
+            (Key::F4, ViewMode::FirstPerson),
+        ] {
+            if window.is_key_pressed(key, KeyRepeat::No) {
+                renderer.mode = m;
+            }
+        }
+        if window.is_key_pressed(Key::F5, KeyRepeat::No) {
+            renderer.voxel_camera = match renderer.voxel_camera {
+                VoxelCamera::Overview => VoxelCamera::Follow,
+                VoxelCamera::Follow => VoxelCamera::Overview,
+            };
+        }
+        if window.is_key_pressed(Key::M, KeyRepeat::No) {
+            renderer.show_map = !renderer.show_map;
+        }
+        if window.is_key_pressed(Key::T, KeyRepeat::No) {
+            renderer.relative_controls = !renderer.relative_controls;
+        }
+        if renderer.mode == ViewMode::Voxel {
+            if window.is_key_down(Key::Q) {
+                renderer.orbit_yaw -= 0.03;
+            }
+            if window.is_key_down(Key::E) {
+                renderer.orbit_yaw += 0.03;
+            }
+        }
+        if before
+            != (
+                renderer.mode,
+                renderer.voxel_camera,
+                renderer.relative_controls,
+            )
+        {
+            window.set_title(&window_title(&renderer));
+            if renderer.mode != ViewMode::Classic {
+                show_telemetry = false;
+            }
+        }
+
+        // Toggle Live Rust Telemetry drawer on [Tab] (classic view only)
+        if renderer.mode == ViewMode::Classic && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
             show_telemetry = !show_telemetry;
             #[cfg(windows)]
             unsafe {
@@ -333,11 +550,17 @@ fn main() {
                 };
                 let hwnd = window.get_window_handle() as windows_sys::Win32::Foundation::HWND;
                 if !hwnd.is_null() {
-                    let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
                     if GetWindowRect(hwnd, &mut rect) != 0 {
                         let cur_w = rect.right - rect.left;
                         let cur_h = rect.bottom - rect.top;
-                        let delta_w = (TELEMETRY_WINDOW_WIDTH as i32) - (ARCADE_WINDOW_WIDTH as i32);
+                        let delta_w =
+                            (TELEMETRY_WINDOW_WIDTH as i32) - (ARCADE_WINDOW_WIDTH as i32);
                         let new_w = if show_telemetry {
                             cur_w + delta_w
                         } else {
@@ -370,7 +593,17 @@ fn main() {
 
         // Arcade cabinet inputs (4-way priority on joystick)
         let mut buttons = 0u8;
-        if window.is_key_down(Key::Up) || window.is_key_down(Key::W) {
+        let fp_turns = renderer.mode == ViewMode::FirstPerson && renderer.relative_controls;
+        if let (true, Some(player)) = (fp_turns, scene.player) {
+            // First-person: up/down = forward/back, left/right = turn.
+            buttons |= relative.map(
+                player.facing,
+                window.is_key_down(Key::Up) || window.is_key_down(Key::W),
+                window.is_key_down(Key::Down) || window.is_key_down(Key::S),
+                window.is_key_down(Key::Left) || window.is_key_down(Key::A),
+                window.is_key_down(Key::Right) || window.is_key_down(Key::D),
+            );
+        } else if window.is_key_down(Key::Up) || window.is_key_down(Key::W) {
             buttons |= INPUT_UP;
         } else if window.is_key_down(Key::Down) || window.is_key_down(Key::S) {
             buttons |= INPUT_DOWN;
@@ -414,7 +647,17 @@ fn main() {
             &machine.bus.roms,
             &mut arcade_fb,
         );
-        present(&mut window, &machine, &arcade_fb, &mut window_fb, wide.as_mut(), show_telemetry);
+        show_frame(
+            &mut window,
+            &machine,
+            &arcade_fb,
+            &mut window_fb,
+            &mut wide,
+            &mut renderer,
+            &mut scene,
+            &mut mode_fb,
+            show_telemetry,
+        );
 
         loop_frames += 1;
         if test_window_frames && loop_frames >= 10 {
