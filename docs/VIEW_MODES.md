@@ -61,8 +61,9 @@ All the original keys still work (5 coin, 1 start, arrows/WASD, Space pump, R re
 | --fullscreen | Borderless fullscreen at the monitor size (from the voxel branch) |
 
 Turn controls (first- and third-person): Up = walk forward, Down = turn around, Left/Right =
-turn. Hold a turn key until Dig Dug reaches the next grid line, just like the
-arcade joystick.
+turn, always as seen from the camera. Dig Dug turns only at grid lines, so a tap
+is remembered and he turns at the next one; pumping calls it off. Keep holding
+Left/Right and he goes on turning; Down turns him around once.
 
 ## How it works
 

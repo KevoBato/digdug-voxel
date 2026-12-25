@@ -9,8 +9,8 @@ use digdug_re::display::{monitor_size, set_fullscreen, show_scaled, DisplayOptio
 use digdug_re::frame_clock::{FpsMeter, FrameCap, FrameClock};
 use digdug_re::gpu::Gpu;
 use digdug_re::hardware::{
-    DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
-    INPUT_START2, INPUT_UP,
+    DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_RIGHT, INPUT_START1,
+    INPUT_START2,
 };
 use digdug_re::hd3d::{refresh_scene, Hd3d};
 use digdug_re::menu::{self, Action, Menu, Presses, Starter};
@@ -983,7 +983,7 @@ fn main() {
         // Arcade cabinet inputs (4-way priority on joystick)
         let mut buttons = 0u8;
         let fp_turns = renderer.mode.turns_with_player() && renderer.relative_controls;
-        let [up, down, left, right] = [
+        let mut ways = [
             (Key::Up, Key::W, pad::UP),
             (Key::Down, Key::S, pad::DOWN),
             (Key::Left, Key::A, pad::LEFT),
@@ -993,18 +993,6 @@ fn main() {
             0 => window.is_key_down(arrow) || window.is_key_down(letter),
             _ => way == side,
         });
-        if let (true, Some(player)) = (fp_turns, scene.player) {
-            // First- and third-person: up/down = forward/back, left/right = turn.
-            buttons |= relative.map(player.facing, up, down, left, right);
-        } else if up {
-            buttons |= INPUT_UP;
-        } else if down {
-            buttons |= INPUT_DOWN;
-        } else if left {
-            buttons |= INPUT_LEFT;
-        } else if right {
-            buttons |= INPUT_RIGHT;
-        }
 
         let any = |keys: [Key; 3]| keys.iter().any(|k| window.is_key_down(*k));
         if any([Key::Space, Key::Z, Key::LeftCtrl]) || pad.held(pad::A | pad::X | pad::RT) {
@@ -1020,8 +1008,9 @@ fn main() {
             buttons |= INPUT_COIN;
         }
         if wait_for_release {
-            wait_for_release = buttons != 0;
+            wait_for_release = buttons != 0 || ways != [false; 4];
             buttons = 0;
+            ways = [false; 4];
         }
         // Run the game ticks that are due (60 per second, however fast frames
         // are drawn). Audio is fed once per tick, so it stays in step.
@@ -1030,7 +1019,11 @@ fn main() {
         let ticks = if menu.is_open() { 0 } else { due };
         let in_3d = renderer.mode.is_3d();
         for _ in 0..ticks {
-            machine.bus.buttons = buttons;
+            // First- and third-person: up/down = forward/back, left/right = turn.
+            // Read every tick, as each one can turn Dig Dug.
+            let fire = buttons & INPUT_FIRE != 0;
+            let facing = scene.player.map(|p| p.facing);
+            machine.bus.buttons = buttons | relative.joystick(fp_turns, facing, ways, fire);
             if let Some(start) = starter.as_mut() {
                 match start.step(machine.bus.namco_credit, playing(&machine)) {
                     Some(pressing) => machine.bus.buttons = pressing,

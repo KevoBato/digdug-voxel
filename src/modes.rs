@@ -1888,17 +1888,36 @@ impl ModeRenderer {
 
 // ------------------------------------------------------- relative controls
 
+/// A turn asked for but perhaps not made yet.
+#[derive(Clone, Copy)]
+struct Turn {
+    /// Quarter turns to the right: 1 right, 2 around, 3 left.
+    steps: u8,
+    from: u8,
+    to: u8,
+    /// Ticks since the key was let go, or since the turn if it is still held.
+    age: u32,
+}
+
 /// Turns "forward / back / turn left / turn right" into the arcade's four
-/// screen directions, based on the way Dig Dug is facing.
+/// screen directions, based on the way Dig Dug is facing. Runs once per tick.
 ///
-/// A turn or reverse is fixed when its key goes down and held while the key
-/// stays down, so the game can finish walking to the next grid line and turn
-/// there exactly as it does with a joystick.
+/// The game turns only at grid lines, which can be half a second apart, so a
+/// turn is remembered after its key is let go and made at the next line. A
+/// key still held after the turn is read again from the new view: left and
+/// right keep turning, back only turns around once.
 #[derive(Default)]
 pub struct RelativeControls {
-    latched: Option<u8>,
-    prev: (bool, bool, bool),
+    turn: Option<Turn>,
+    prev: [bool; 3],
 }
+
+/// Longest wait for a grid line after the key is let go; digging from one to
+/// the next takes about 33 ticks.
+const TURN_WAIT: u32 = 45;
+/// Ticks a held key walks straight on before it turns again: long enough to
+/// pass one grid line, so letting go late does not turn twice.
+const TURN_AGAIN: u32 = 45;
 
 pub fn input_for_facing(facing: u8) -> u8 {
     match facing & 0x07 {
@@ -1910,23 +1929,58 @@ pub fn input_for_facing(facing: u8) -> u8 {
 }
 
 impl RelativeControls {
-    pub fn map(&mut self, facing: u8, forward: bool, back: bool, left: bool, right: bool) -> u8 {
+    /// The cabinet's joystick for one tick. `held` is up, down, left, right;
+    /// `turns` says whether they are read from Dig Dug's point of view.
+    pub fn joystick(&mut self, turns: bool, facing: Option<u8>, held: [bool; 4], fire: bool) -> u8 {
+        let [up, down, left, right] = held;
+        match facing {
+            Some(facing) if turns => self.map(facing, held, fire),
+            _ => {
+                *self = Self::default();
+                match () {
+                    _ if up => INPUT_UP,
+                    _ if down => INPUT_DOWN,
+                    _ if left => INPUT_LEFT,
+                    _ if right => INPUT_RIGHT,
+                    _ => 0,
+                }
+            }
+        }
+    }
+
+    fn map(&mut self, facing: u8, [forward, back, left, right]: [bool; 4], fire: bool) -> u8 {
         let facing = facing & 0x06;
-        let rotate = |steps: u8| (facing + steps * 2) & 0x06;
-        let (pl, pr, pb) = self.prev;
-        if left && !pl {
-            self.latched = Some(rotate(3));
-        } else if right && !pr {
-            self.latched = Some(rotate(1));
-        } else if back && !pb {
-            self.latched = Some(rotate(2));
+        let begin = |steps: u8| Turn { steps, from: facing, to: (facing + steps * 2) & 0x06, age: 0 };
+        let keys = [(left, 3), (right, 1), (back, 2)];
+        let held = |steps: u8| keys.iter().any(|k| k.0 && k.1 == steps);
+
+        let pressed = keys.iter().zip(self.prev).find(|(key, before)| key.0 && !before);
+        self.prev = [left, right, back];
+        if let Some((key, _)) = pressed {
+            self.turn = Some(begin(key.1));
         }
-        if !left && !right && !back {
-            self.latched = None;
+        self.turn = self.turn.and_then(|mut turn| {
+            let still = held(turn.steps);
+            turn.age += 1;
+            if facing == turn.to {
+                let again = turn.steps != 2 && turn.age > TURN_AGAIN;
+                still.then(|| if again { begin(turn.steps) } else { turn })
+            } else if facing != turn.from {
+                // The game turned him itself, as it does when a round starts.
+                still.then(|| begin(turn.steps))
+            } else if still {
+                Some(Turn { age: 0, ..turn })
+            } else {
+                // Pumping calls off a turn, so he doesn't walk on afterwards.
+                let called_off = fire && !forward;
+                (turn.age <= TURN_WAIT && !called_off).then_some(turn)
+            }
+        });
+        if self.turn.is_none() {
+            self.turn = keys.iter().find(|k| k.0).map(|k| begin(k.1));
         }
-        self.prev = (left, right, back);
-        match self.latched {
-            Some(dir) => input_for_facing(dir),
+        match self.turn {
+            Some(turn) => input_for_facing(turn.to),
             None if forward => input_for_facing(facing),
             None => 0,
         }
@@ -1938,17 +1992,69 @@ mod tests {
     use super::*;
     use crate::scene::synthetic_scene;
 
+    const NONE: [bool; 4] = [false; 4];
+    const FORWARD: [bool; 4] = [true, false, false, false];
+    const BACK: [bool; 4] = [false, true, false, false];
+    const LEFT: [bool; 4] = [false, false, true, false];
+    const RIGHT: [bool; 4] = [false, false, false, true];
+
     #[test]
-    fn turning_left_while_facing_down_moves_right_on_screen() {
+    fn turns_are_read_from_dig_dugs_point_of_view() {
+        for (facing, held, want) in [
+            (4, LEFT, INPUT_RIGHT),
+            (4, RIGHT, INPUT_LEFT),
+            (4, FORWARD, INPUT_DOWN),
+            (0, BACK, INPUT_DOWN),
+            (6, RIGHT, INPUT_UP),
+            (2, LEFT, INPUT_UP),
+        ] {
+            let mut rc = RelativeControls::default();
+            assert_eq!(rc.joystick(true, Some(facing), held, false), want);
+        }
         let mut rc = RelativeControls::default();
-        assert_eq!(rc.map(4, false, false, true, false), INPUT_RIGHT);
-        // Still held after the game has turned: keeps the same screen direction.
-        assert_eq!(rc.map(2, false, false, true, false), INPUT_RIGHT);
-        assert_eq!(rc.map(2, true, false, false, false), INPUT_RIGHT);
-        assert_eq!(rc.map(2, false, false, false, false), 0);
-        assert_eq!(rc.map(0, false, true, false, false), INPUT_DOWN);
-        assert_eq!(rc.map(0, false, false, false, false), 0);
-        assert_eq!(rc.map(6, false, false, false, true), INPUT_UP);
+        assert_eq!(rc.joystick(false, Some(4), LEFT, false), INPUT_LEFT);
+        assert_eq!(rc.joystick(true, None, LEFT, false), INPUT_LEFT);
+    }
+
+    #[test]
+    fn a_tapped_turn_waits_for_the_next_grid_line() {
+        for then in [NONE, FORWARD] {
+            let mut rc = RelativeControls::default();
+            rc.map(4, LEFT, false);
+            for _ in 0..35 {
+                assert_eq!(rc.map(4, then, false), INPUT_RIGHT);
+            }
+            let after = if then == FORWARD { INPUT_RIGHT } else { 0 };
+            assert_eq!(rc.map(2, then, false), after);
+        }
+        // It is given up if he cannot get there, or starts pumping.
+        let mut rc = RelativeControls::default();
+        rc.map(4, LEFT, false);
+        assert_eq!((0..60).map(|_| rc.map(4, NONE, false)).last(), Some(0));
+        rc.map(4, LEFT, false);
+        assert_eq!(rc.map(4, NONE, true), 0);
+        assert_eq!(rc.map(4, NONE, false), 0);
+    }
+
+    #[test]
+    fn a_held_turn_is_read_again_from_the_new_view() {
+        let mut rc = RelativeControls::default();
+        assert_eq!(rc.map(0, RIGHT, false), INPUT_RIGHT);
+        for _ in 0..TURN_AGAIN {
+            assert_eq!(rc.map(2, RIGHT, false), INPUT_RIGHT);
+        }
+        assert_eq!(rc.map(2, RIGHT, false), INPUT_DOWN);
+        // Turning around happens once, however long it is held.
+        let mut rc = RelativeControls::default();
+        assert_eq!(rc.map(0, BACK, false), INPUT_DOWN);
+        assert!((0..200).all(|_| rc.map(4, BACK, false) == INPUT_DOWN));
+    }
+
+    #[test]
+    fn a_held_turn_follows_the_game_turning_dig_dug_itself() {
+        let mut rc = RelativeControls::default();
+        assert_eq!(rc.map(6, LEFT, false), INPUT_DOWN);
+        assert_eq!(rc.map(0, LEFT, false), INPUT_LEFT);
     }
 
     #[test]

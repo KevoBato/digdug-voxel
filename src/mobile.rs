@@ -8,7 +8,7 @@ use crate::audio::{NamcoWsgAudio, Synth};
 use crate::display::{DisplayOptions, WidePresenter};
 use crate::frame_clock::{FpsMeter, MAX_CATCH_UP, TICK_HZ};
 use crate::gpu::Gpu;
-use crate::hardware::{DigDugMachine, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
+use crate::hardware::{DigDugMachine, INPUT_FIRE};
 use crate::hd3d::{refresh_scene, Hd3d};
 use crate::menu::{self, Action, Menu, Presses, Starter};
 use crate::modes::{counter_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode, VoxelCamera};
@@ -269,41 +269,28 @@ impl Game {
         }
     }
 
-    /// The cabinet's buttons for what the player is doing.
-    fn buttons(&mut self, pad: &PadState) -> u8 {
+    /// The ways the player is pushing (up, down, left, right) and the pump.
+    fn controls(&mut self, pad: &PadState) -> ([bool; 4], bool) {
         let ways = [pad::UP, pad::DOWN, pad::LEFT, pad::RIGHT].map(|side| self.way == side);
-        let turns = self.renderer.mode.turns_with_player() && self.renderer.relative_controls;
-        let mut buttons = match (turns, self.scene.player) {
-            // Forward, back and turning.
-            (true, Some(player)) => {
-                let [up, down, left, right] = ways;
-                self.relative.map(player.facing, up, down, left, right)
-            }
-            _ => match self.way {
-                pad::UP => INPUT_UP,
-                pad::DOWN => INPUT_DOWN,
-                pad::LEFT => INPUT_LEFT,
-                pad::RIGHT => INPUT_RIGHT,
-                _ => 0,
-            },
-        };
-        if pad.held(pad::A | pad::X | pad::RT) {
-            buttons |= INPUT_FIRE;
-        }
+        let fire = pad.held(pad::A | pad::X | pad::RT);
         if self.wait_for_release {
-            self.wait_for_release = buttons != 0;
-            return 0;
+            self.wait_for_release = fire || ways != [false; 4];
+            return ([false; 4], false);
         }
-        buttons
+        (ways, fire)
     }
 
     fn run_ticks(&mut self, pad: &PadState, dt: f32) {
-        let buttons = self.buttons(pad);
+        let (ways, fire) = self.controls(pad);
+        let turns = self.renderer.mode.turns_with_player() && self.renderer.relative_controls;
         // The open menu pauses the game; its share of time is dropped.
         let due = self.pace.ticks(f64::from(dt));
         let ticks = if self.menu.is_open() { 0 } else { due };
         for _ in 0..ticks {
-            self.machine.bus.buttons = buttons;
+            // Read every tick, as each one can turn Dig Dug.
+            let facing = self.scene.player.map(|p| p.facing);
+            let way = self.relative.joystick(turns, facing, ways, fire);
+            self.machine.bus.buttons = way | if fire { INPUT_FIRE } else { 0 };
             if let Some(start) = self.starter.as_mut() {
                 match start.step(self.machine.bus.namco_credit, playing(&self.machine)) {
                     Some(pressing) => self.machine.bus.buttons = pressing,
