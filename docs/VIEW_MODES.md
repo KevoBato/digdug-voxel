@@ -131,3 +131,20 @@ fed once per tick, so speed and timing never change. Drawing is separate:
 - The voxel overview reuses its terrain picture while the terrain hasn't
   changed (walking in dug tunnels), and redraws only the characters.
 
+## Voxel figures
+
+In the 3D views every sprite is drawn as a chunky 3D-pixel figure built from
+its own picture (each animation frame and facing, for Dig Dug, Pookas,
+Fygars, rocks, vegetables, the hose and fire): each pixel becomes a column of
+cubes, bodies are deeper in the middle than at the edges, eyes and other
+bright details stand out on the front, and the back shows the body colour.
+Models are built once per picture and cached.
+
+- Voxel overview and follow: figures keep one facing, so turning the camera
+  (Q/E) shows their sides and backs. Rocks are figures too.
+- Third person: Dig Dug faces where he walks, so the camera sees his back;
+  the others face the camera.
+- First person: figures face the camera, kept a little way off when close.
+- V switches between voxel figures and the flat cut-outs; `--flat-sprites`
+  starts with the cut-outs.
+

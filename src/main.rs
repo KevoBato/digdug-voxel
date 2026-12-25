@@ -27,7 +27,7 @@ const COUNTER_RGB: u32 = 0x60FF60;
 // `--3d-4k` lets the voxel and first-person views draw up to 3840x2160
 // (they stop at 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [F10] FPS";
+    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Figures  [F10] FPS";
 
 fn window_title(renderer: &ModeRenderer) -> String {
     let extra = match renderer.mode {
@@ -38,10 +38,18 @@ fn window_title(renderer: &ModeRenderer) -> String {
         m if m.turns_with_player() => " (screen-direction controls, [T] to switch)".to_string(),
         _ => String::new(),
     };
+    let figures = if !renderer.mode.is_3d() {
+        ""
+    } else if renderer.voxel_sprites {
+        ", voxel figures"
+    } else {
+        ", flat figures"
+    };
     format!(
-        "Dig Dug  -  {}{}  -  [5] Coin  [1] Start  {}",
+        "Dig Dug  -  {}{}{}  -  [5] Coin  [1] Start  {}",
         renderer.mode.label(),
         extra,
+        figures,
         KEY_HELP
     )
 }
@@ -475,6 +483,8 @@ fn main() {
         std::process::exit(64);
     });
     let mut renderer = ModeRenderer::new(mode);
+    // `--flat-sprites` starts with the flat cut-outs (V switches at any time).
+    renderer.voxel_sprites = !args.iter().any(|a| a == "--flat-sprites");
     let mut scene = Scene::new();
     let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];
     let mut relative = RelativeControls::default();
@@ -673,6 +683,10 @@ fn main() {
         if window.is_key_pressed(Key::T, KeyRepeat::No) {
             renderer.relative_controls = !renderer.relative_controls;
         }
+        if window.is_key_pressed(Key::V, KeyRepeat::No) {
+            renderer.voxel_sprites = !renderer.voxel_sprites;
+            window.set_title(&window_title(&renderer));
+        }
         if renderer.mode == ViewMode::Voxel {
             // About 1.8 radians a second, whatever the frame rate.
             let turn = 1.8 * frame_dt.min(0.1);
@@ -695,9 +709,7 @@ fn main() {
                 show_telemetry = false;
             }
             // Entering a 3D view: start from the current tick, no easing.
-            if renderer.mode != before.0
-                && renderer.mode.is_3d()
-            {
+            if renderer.mode != before.0 && renderer.mode.is_3d() {
                 refresh_scene(&mut scene, &machine, hd3d.as_mut());
                 prev_motion = None;
             }

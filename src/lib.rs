@@ -19,6 +19,7 @@ pub mod timeline;
 pub mod timing;
 pub mod verify;
 pub mod video;
+pub mod voxel_sprites;
 pub mod z80;
 pub mod z80_ref;
 

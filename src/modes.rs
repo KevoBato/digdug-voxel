@@ -11,6 +11,7 @@ use crate::scene::{
     Cell, PlayerView, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
     HOSE_SLOTS, PLAYER_SPRITE, ROCK_SLOTS, SKY_BOTTOM, W,
 };
+use crate::voxel_sprites::{draw_voxel_sprites, Facing, VoxelCache};
 
 pub const WIDE_W: usize = 512;
 pub const WIDE_H: usize = 288;
@@ -120,7 +121,7 @@ impl Zoom {
 
 // ---------------------------------------------------------------- colours
 
-fn scale_rgb(c: u32, f: f32) -> u32 {
+pub(crate) fn scale_rgb(c: u32, f: f32) -> u32 {
     let f = f.max(0.0);
     let r = (((c >> 16) & 0xFF) as f32 * f).min(255.0) as u32;
     let g = (((c >> 8) & 0xFF) as f32 * f).min(255.0) as u32;
@@ -128,7 +129,7 @@ fn scale_rgb(c: u32, f: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
     let ch = |s: u32| -> u32 {
         let x = ((a >> s) & 0xFF) as f32;
@@ -438,12 +439,12 @@ pub struct Camera {
 }
 
 impl Camera {
-    fn basis(&self) -> ((f32, f32), (f32, f32)) {
+    pub(crate) fn basis(&self) -> ((f32, f32), (f32, f32)) {
         let (s, c) = self.yaw.sin_cos();
         ((s, -c), (c, s))
     }
 
-    fn focal(&self, w: usize) -> f32 {
+    pub(crate) fn focal(&self, w: usize) -> f32 {
         (w as f32 / 2.0) / (self.fov / 2.0).tan()
     }
 
@@ -812,14 +813,7 @@ pub fn draw_billboards(
 
 /// Draws the pump hose along the ground from Dig Dug to its tip, for the
 /// third-person view (the arcade's hose pictures are flat and point sideways).
-fn draw_hose(
-    scene: &Scene,
-    cam: &Camera,
-    out: &mut [u32],
-    depth: &mut [f32],
-    w: usize,
-    h: usize,
-) {
+fn draw_hose(scene: &Scene, cam: &Camera, out: &mut [u32], depth: &mut [f32], w: usize, h: usize) {
     let Some(pl) = scene.player.filter(|p| p.harpoon) else {
         return;
     };
@@ -971,8 +965,7 @@ pub fn draw_hud_strip(
             let r = (src >> 16) & 0xFF;
             let g = (src >> 8) & 0xFF;
             let b = src & 0xFF;
-            let is_letter =
-                r.max(g) > 0x60 || (b > 0xC0 && r > 0x40) || (on_black && b > 0x40);
+            let is_letter = r.max(g) > 0x60 || (b > 0xC0 && r > 0x40) || (on_black && b > 0x40);
             out[o] = if is_letter {
                 src
             } else {
@@ -1208,6 +1201,9 @@ pub struct ModeRenderer {
     /// The overview's terrain only changes on game ticks and while orbiting,
     /// so frames in between reuse it and redraw just the characters.
     terrain_cache: Option<TerrainCache>,
+    /// Draw sprites as chunky voxel figures (V), or as flat cut-outs.
+    pub voxel_sprites: bool,
+    sprite_models: VoxelCache,
 }
 
 struct TerrainCache {
@@ -1219,6 +1215,8 @@ struct TerrainCache {
 impl ModeRenderer {
     pub fn new(mode: ViewMode) -> Self {
         Self {
+            voxel_sprites: true,
+            sprite_models: VoxelCache::default(),
             mode,
             voxel_camera: VoxelCamera::Overview,
             orbit_yaw: 0.0,
@@ -1407,7 +1405,9 @@ impl ModeRenderer {
             ViewMode::Voxel | ViewMode::ThirdPerson => {
                 // Rocks fall between ticks too, but they are part of the
                 // terrain, so they move once per tick.
-                self.hf.build(scene, true, VOXEL_DIRT_HEIGHT);
+                // Rocks are raised blocks in the terrain unless they are drawn
+                // as voxel figures with the other sprites.
+                self.hf.build(scene, !self.voxel_sprites, VOXEL_DIRT_HEIGHT);
                 let chase = self.mode == ViewMode::ThirdPerson;
                 let cam = match self.voxel_camera {
                     _ if chase => {
@@ -1443,8 +1443,7 @@ impl ModeRenderer {
                 // dug tunnels leaves it unchanged, so most frames reuse it.
                 let key = (self.hf.fingerprint(), self.orbit_yaw.to_bits(), w, h);
                 let still = !chase && self.voxel_camera == VoxelCamera::Overview;
-                let cached = still
-                    && self.terrain_cache.as_ref().is_some_and(|c| c.key == key);
+                let cached = still && self.terrain_cache.as_ref().is_some_and(|c| c.key == key);
                 if cached {
                     let c = self.terrain_cache.as_ref().unwrap();
                     out[..w * h].copy_from_slice(&c.colour);
@@ -1484,22 +1483,51 @@ impl ModeRenderer {
                 if chase {
                     draw_hose(scene, &cam, out, &mut self.depth, w, h);
                 }
+                let figures = self.voxel_sprites;
                 let skip = |s: &SpriteImage| {
-                    ROCK_SLOTS.contains(&s.slot) || (chase && HOSE_SLOTS.contains(&s.slot))
+                    (!figures && ROCK_SLOTS.contains(&s.slot))
+                        || (chase && HOSE_SLOTS.contains(&s.slot))
                 };
-                draw_billboards(
-                    scene,
-                    &self.hf,
-                    &cam,
-                    out,
-                    &mut self.depth,
-                    w,
-                    h,
-                    &style,
-                    &skip,
-                    &offsets,
-                    fog,
-                );
+                if figures {
+                    // Overview and follow: figures keep one facing, so turning
+                    // the camera shows their sides. Third person: Dig Dug
+                    // faces where he walks, the rest face the camera.
+                    let cam_yaw = cam.yaw;
+                    let facing = |s: &SpriteImage| match (chase, s.slot == PLAYER_SPRITE) {
+                        (false, _) => Facing::Fixed,
+                        (true, true) => Facing::Yaw(cam_yaw),
+                        (true, false) => Facing::TowardCamera,
+                    };
+                    draw_voxel_sprites(
+                        scene,
+                        &self.hf,
+                        &cam,
+                        out,
+                        &mut self.depth,
+                        w,
+                        h,
+                        &style,
+                        &skip,
+                        &offsets,
+                        fog,
+                        &facing,
+                        &mut self.sprite_models,
+                    );
+                } else {
+                    draw_billboards(
+                        scene,
+                        &self.hf,
+                        &cam,
+                        out,
+                        &mut self.depth,
+                        w,
+                        h,
+                        &style,
+                        &skip,
+                        &offsets,
+                        fog,
+                    );
+                }
                 draw_messages(scene, on_screen_text, out, w, h);
                 self.draw_overlays(out, w, h, arcade);
             }
@@ -1550,19 +1578,37 @@ impl ModeRenderer {
                     over_dirt: false,
                     upright_player: false,
                 };
-                draw_billboards(
-                    scene,
-                    &self.hf,
-                    &cam,
-                    out,
-                    &mut self.depth,
-                    w,
-                    h,
-                    &style,
-                    &skip,
-                    &offsets,
-                    fog,
-                );
+                if self.voxel_sprites {
+                    draw_voxel_sprites(
+                        scene,
+                        &self.hf,
+                        &cam,
+                        out,
+                        &mut self.depth,
+                        w,
+                        h,
+                        &style,
+                        &skip,
+                        &offsets,
+                        fog,
+                        &|_: &SpriteImage| Facing::TowardCamera,
+                        &mut self.sprite_models,
+                    );
+                } else {
+                    draw_billboards(
+                        scene,
+                        &self.hf,
+                        &cam,
+                        out,
+                        &mut self.depth,
+                        w,
+                        h,
+                        &style,
+                        &skip,
+                        &offsets,
+                        fog,
+                    );
+                }
                 draw_pump_hud(out, w, h, firing, self.clock as u32);
                 draw_messages(scene, on_screen_text, out, w, h);
                 self.draw_overlays(out, w, h, arcade);
@@ -1700,7 +1746,10 @@ mod tests {
         r.mode = ViewMode::ThirdPerson;
         assert_eq!(r.chase_zoom.target, 1.0);
         r.zoom_by(100.0);
-        assert_eq!((r.chase_zoom.target, r.follow_zoom.target), (Zoom::MAX, Zoom::MIN));
+        assert_eq!(
+            (r.chase_zoom.target, r.follow_zoom.target),
+            (Zoom::MAX, Zoom::MIN)
+        );
     }
 
     #[test]
