@@ -1238,6 +1238,10 @@ void main() {
         /// Shows what was drawn.
         #[cfg(target_os = "linux")]
         pub fn present(&mut self) {
+            if let Some(canvas) = &self.canvas {
+                // SAFETY: the context is current.
+                unsafe { canvas.show(&self.gl) };
+            }
             self.surface.swap();
         }
 
