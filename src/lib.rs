@@ -1,6 +1,9 @@
 pub mod audio;
+pub mod boulder;
+pub mod crumbs;
 pub mod decomp;
 pub mod disasm;
+pub mod detail;
 pub mod display;
 pub mod figure_files;
 pub mod figures;
@@ -13,6 +16,7 @@ pub mod hd3d;
 pub mod ios;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod light;
 pub mod menu;
 pub mod mobile;
 pub mod modes;

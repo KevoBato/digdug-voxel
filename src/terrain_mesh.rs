@@ -1,6 +1,7 @@
 //! Turns the terrain's height map into flat tops and upright walls for the
 //! graphics card. Colours are not part of the mesh: the shader looks them up
 //! by world position, so the mesh only changes when heights do.
+use crate::detail::{smoothed, Detail, CHUNK, CHUNKS_X, CHUNKS_Y, D, FINE_ROWS, FINE_W, TALL};
 use crate::modes::Heightfield;
 use crate::scene::{FIELD_ROWS, W};
 
@@ -33,13 +34,16 @@ fn height(hf: &Heightfield, x: i32, y: i32) -> f32 {
 struct Mesh<'a> {
     hf: &'a Heightfield,
     out: Vec<f32>,
+    /// Four corners to a piece, rather than six.
+    shared: bool,
 }
 
 impl Mesh<'_> {
     /// Two triangles from corners given as (position, outward direction). The
     /// shader nudges corners outward by a sliver of a pixel to close seams.
     fn quad(&mut self, corners: [([f32; 3], [f32; 3]); 4], kind: f32, owner: i32) {
-        for i in [0, 1, 2, 2, 1, 3] {
+        let order: &[usize] = if self.shared { &[0, 1, 2, 3] } else { &[0, 1, 2, 2, 1, 3] };
+        for &i in order {
             let (p, d) = corners[i];
             self.out.extend_from_slice(&p);
             self.out.extend_from_slice(&d);
@@ -96,9 +100,41 @@ impl Mesh<'_> {
     }
 }
 
+impl Mesh<'_> {
+    /// The world beyond the field: bands of rows to the left and right. Each
+    /// cell counts as `cubes` owners.
+    fn beyond(&mut self, cubes: i32) {
+        let (w, rows) = (W as i32, FIELD_ROWS as i32);
+        let hf = self.hf;
+        self.top(-EDGE, w + EDGE, -EDGE, 0, 0.0);
+        self.top(-EDGE, w + EDGE, rows, rows + EDGE, height(hf, -1, rows));
+        let mut start = 0;
+        for y in 0..=rows {
+            let (before, after) = (height(hf, -1, y - 1), height(hf, -1, y));
+            for (a, b) in [(-EDGE, 0), (w, w + EDGE)] {
+                if y > start && (y == rows || before != after) {
+                    self.top(a, b, start, y, before);
+                }
+                if (before - after).abs() > 0.01 {
+                    let from = self.out.len();
+                    self.wall(WALL_Y, y, a, b, before, after);
+                    for corner in self.out[from..].chunks_mut(FLOATS) {
+                        // The small cube at the wall, not the cell's first.
+                        let last = if before > after { cubes - 1 } else { 0 };
+                        corner[FLOATS - 1] = corner[FLOATS - 1] * cubes as f32 + last as f32;
+                    }
+                }
+            }
+            if before != after {
+                start = y;
+            }
+        }
+    }
+}
+
 /// Builds the whole world as triangles, `FLOATS` numbers per corner.
 pub fn build(hf: &Heightfield) -> Vec<f32> {
-    let mut m = Mesh { hf, out: Vec::new() };
+    let mut m = Mesh { hf, out: Vec::new(), shared: false };
     let (w, rows) = (W as i32, FIELD_ROWS as i32);
     // Tops: runs of equal height along a row, joined with the row above.
     let mut open: Vec<(i32, i32, i32, f32)> = Vec::new();
@@ -125,24 +161,95 @@ pub fn build(hf: &Heightfield) -> Vec<f32> {
     for y in 0..=rows {
         m.walls(WALL_Y, y, w);
     }
-    // The world beyond the field: bands of rows to the left and right.
-    m.top(-EDGE, w + EDGE, -EDGE, 0, 0.0);
-    m.top(-EDGE, w + EDGE, rows, rows + EDGE, height(hf, -1, rows));
-    let mut start = 0;
-    for y in 0..=rows {
-        let (before, after) = (height(hf, -1, y - 1), height(hf, -1, y));
-        for (a, b) in [(-EDGE, 0), (w, w + EDGE)] {
-            if y > start && (y == rows || before != after) {
-                m.top(a, b, start, y, before);
-            }
-            if (before - after).abs() > 0.01 {
-                m.wall(WALL_Y, y, a, b, before, after);
+    m.beyond(1);
+    m.out
+}
+
+/// One chunk of the detailed dirt as triangles, in the same form. Owners are
+/// rows and columns of small cubes, and walls count as `SPECKLED` when they
+/// are tall enough to show the stony pattern. There are four corners to a
+/// piece, to draw in the order 0, 1, 2, 2, 1, 3. `far` leaves small bumps out,
+/// where they would be smaller than a pixel.
+pub fn build_fine(detail: &Detail, hf: &Heightfield, chunk: usize, far: bool) -> Vec<f32> {
+    const SIDE: usize = CHUNK * D;
+    let (cx, cy) = (chunk % CHUNKS_X, chunk / CHUNKS_X);
+    let (x0, y0) = ((cx * SIDE) as i32, (cy * SIDE) as i32);
+    let (x1, y1) = (x0 + SIDE as i32, y0 + SIDE as i32);
+    let at = |x: i32, y: i32| {
+        if x >= 0 && y >= 0 && x < FINE_W as i32 && y < FINE_ROWS as i32 {
+            let h = detail.height[y as usize * FINE_W + x as usize];
+            if far { smoothed(h, hf.dirt) } else { h }
+        } else if y < 0 {
+            0.0
+        } else {
+            hf.outside_height[(y as usize / D).min(FIELD_ROWS - 1) * W]
+        }
+    };
+    let mut m = Mesh { hf, out: Vec::new(), shared: true };
+    let unit = 1.0 / D as f32;
+    // Tops, joined up as in `build`.
+    let mut open: Vec<(i32, i32, i32, f32)> = Vec::new();
+    let mut runs: Vec<(i32, i32, i32, f32)> = Vec::new();
+    for y in y0..=y1 {
+        runs.clear();
+        if y < y1 {
+            let mut start = x0;
+            for x in x0 + 1..=x1 {
+                if x == x1 || at(x, y) != at(start, y) {
+                    runs.push((start, x, y, at(start, y)));
+                    start = x;
+                }
             }
         }
-        if before != after {
-            start = y;
+        // Both lists go from left to right.
+        let mut next = 0;
+        for &(a, b, top, z) in &open {
+            while next < runs.len() && runs[next].0 < a {
+                next += 1;
+            }
+            match runs.get_mut(next) {
+                Some(r) if (r.0, r.1, r.3) == (a, b, z) => r.2 = top,
+                _ => {
+                    let c = |x: i32, y: i32, dx, dy| ([x as f32 * unit, y as f32 * unit, z], [dx, dy, 0.0]);
+                    m.quad([c(a, top, -1.0, -1.0), c(b, top, 1.0, -1.0), c(a, y, -1.0, 1.0), c(b, y, 1.0, 1.0)], TOP, 0);
+                }
+            }
         }
+        std::mem::swap(&mut open, &mut runs);
     }
+    let mut walls = |kind: f32, line: i32, from: i32, to: i32| {
+        let pair = |i: i32| if kind == WALL_X { (at(line - 1, i), at(line, i)) } else { (at(i, line - 1), at(i, line)) };
+        let mut start = from;
+        for i in from + 1..=to {
+            let p = pair(start);
+            if i == to || pair(i) != p {
+                if p.0 != p.1 {
+                    let (owner, low, high) = if p.0 > p.1 { (line - 1, p.1, p.0) } else { (line, p.0, p.1) };
+                    let c = |along: i32, z: f32, da: f32, dz: f32| {
+                        let (a, b) = (line as f32 * unit, along as f32 * unit);
+                        if kind == WALL_X { ([a, b, z], [0.0, da, dz]) } else { ([b, a, z], [da, 0.0, dz]) }
+                    };
+                    let corners = [c(start, high, -1.0, 1.0), c(i, high, 1.0, 1.0), c(start, low, -1.0, -1.0), c(i, low, 1.0, -1.0)];
+                    m.quad(corners, if high - low > TALL { kind + SPECKLED } else { kind }, owner);
+                }
+                start = i;
+            }
+        }
+    };
+    // Each chunk has the walls on its left and top; the last ones all four.
+    for x in x0..x1 + i32::from(cx + 1 == CHUNKS_X) {
+        walls(WALL_X, x, y0, y1);
+    }
+    for y in y0..y1 + i32::from(cy + 1 == CHUNKS_Y) {
+        walls(WALL_Y, y, x0, x1);
+    }
+    m.out
+}
+
+/// The earth beyond the field, for the detailed dirt.
+pub fn build_beyond(hf: &Heightfield) -> Vec<f32> {
+    let mut m = Mesh { hf, out: Vec::new(), shared: true };
+    m.beyond(D as i32);
     m.out
 }
 
@@ -151,14 +258,14 @@ mod tests {
     use super::*;
 
     /// Area of all tops, and of all walls, inside the field.
-    fn areas(mesh: &[f32]) -> (f32, f32) {
+    fn areas(mesh: &[f32], corners: usize) -> (f32, f32) {
         let (mut tops, mut walls) = (0.0, 0.0);
-        for q in mesh.chunks(FLOATS * 6) {
+        for q in mesh.chunks(FLOATS * corners) {
             let p = |i: usize| &q[i * FLOATS..i * FLOATS + 3];
             let side = |a: usize, b: usize| (0..3).map(|k| (p(a)[k] - p(b)[k]).abs()).sum::<f32>();
             // Corners 0, 1 and 2 of the quad.
             let area = side(0, 1) * side(0, 2);
-            let inside = (0..6).all(|i| (0.0..=W as f32).contains(&p(i)[0]) && (0.0..=FIELD_ROWS as f32).contains(&p(i)[1]));
+            let inside = (0..corners).all(|i| (0.0..=W as f32).contains(&p(i)[0]) && (0.0..=FIELD_ROWS as f32).contains(&p(i)[1]));
             match (inside, q[6] == TOP) {
                 (false, _) => {}
                 (true, true) => tops += area,
@@ -178,10 +285,46 @@ mod tests {
                 hf.height[y * W + x] = 0.0;
             }
         }
-        let (tops, walls) = areas(&build(&hf));
+        let (tops, walls) = areas(&build(&hf), 6);
         assert_eq!(tops, (W * FIELD_ROWS) as f32);
         // Plus the sky edge above row 0, where the dirt drops to nothing.
         assert_eq!(walls, (2.0 * (30.0 + 10.0) + W as f32) * hf.dirt);
+    }
+
+    #[test]
+    fn detailed_dirt_is_covered_once_and_closed() {
+        let mut hf = Heightfield::new();
+        hf.build(&crate::scene::synthetic_scene(), false, 6.0);
+        hf.detail = Some(Box::default());
+        hf.refine();
+        let detail = hf.detail.as_ref().unwrap();
+        for far in [false, true] {
+            let mesh: Vec<f32> = (0..CHUNKS_X * CHUNKS_Y).flat_map(|c| build_fine(detail, &hf, c, far)).collect();
+            let (tops, walls) = areas(&mesh, 4);
+            assert!((tops - (W * FIELD_ROWS) as f32).abs() < 1.0, "{tops}");
+            // Every step between neighbours needs a wall just as tall.
+            let at = |x: usize, y: usize| {
+                let h = detail.height[y * FINE_W + x];
+                if far { smoothed(h, hf.dirt) } else { h }
+            };
+            let mut steps = 0.0f64;
+            for y in 0..FINE_ROWS {
+                let beside = hf.outside_height[y / D * W];
+                for x in 0..FINE_W {
+                    let left = if x > 0 { at(x - 1, y) } else { beside };
+                    let above = if y > 0 { at(x, y - 1) } else { 0.0 };
+                    let right = if x + 1 == FINE_W { (at(x, y) - beside).abs() } else { 0.0 };
+                    let below = if y + 1 == FINE_ROWS { (at(x, y) - hf.dirt).abs() } else { 0.0 };
+                    steps += f64::from((at(x, y) - left).abs() + (at(x, y) - above).abs() + right + below);
+                }
+            }
+            let steps = steps as f32 / D as f32;
+            assert!((walls - steps).abs() < steps * 1e-3, "{walls} {steps}");
+            // Few enough to draw hundreds of times a second.
+            let pieces = mesh.len() / FLOATS / 4;
+            println!("{pieces} pieces");
+            assert!(pieces < if far { 60_000 } else { 160_000 }, "{pieces}");
+        }
     }
 
     #[test]

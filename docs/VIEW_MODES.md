@@ -148,6 +148,34 @@ burst and flatten. The eyes that drift through the dirt always face you. V
 switches to the flat arcade pictures and back. Fire, prizes and scores are
 still flat.
 
+## Detailed dirt and rocks
+
+The 3D views draw the dirt and the rocks in cubes a quarter and a third of an
+arcade pixel wide. N, or "Dirt and rocks" in the menu, switches back to the
+plain ones; `--plain-dirt` starts that way.
+
+- `src/detail.rs` turns the height field into fine heights and colours: the
+  arcade's specks as set-in stones, pebbles, cracks, broken tunnel edges with
+  crumbs at their foot, stones in the walls, roots, and soft shade. Where
+  tunnels are never changes, and the game never reads any of it. After
+  digging, only the 8x8 blocks around the change are worked out again.
+- `src/boulder.rs` makes the rocks: three shapes, whole, split and rubble.
+- `src/crumbs.rs` throws dirt when a tunnel gets longer, and bits off rocks
+  that rock, fall or break.
+- `src/light.rs` has the shadows of characters and rocks, the light Dig Dug
+  carries, and the glow of fire. Only the ground is lit by his light; the
+  characters keep their colours, apart from the glow of fire.
+- The graphics card and the processor draw from the same heights, colours and
+  lights. Far away the card leaves out bumps too small to see and uses
+  smaller copies of the colours.
+
+To look at it without ROMs, on a made-up level:
+
+```powershell
+cargo run --locked --release --example terrain_preview -- screenshots\terrain
+cargo run --locked --release --example terrain_preview -- screenshots\terrain-plain plain
+```
+
 ## Menu and controllers
 
 Esc, or Back on a controller, opens a menu over any view and pauses the game.

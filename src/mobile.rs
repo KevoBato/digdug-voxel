@@ -102,6 +102,9 @@ impl Game {
         let mut renderer = ModeRenderer::new(settings.view);
         renderer.set_max_size(7680, 7680);
         settings.apply(&mut renderer);
+        if settings.detail {
+            std::thread::spawn(crate::detail::prepare);
+        }
         let mut game = Self {
             machine,
             arcade: Box::new([0; ARCADE_WIDTH * ARCADE_HEIGHT]),

@@ -8,10 +8,13 @@
 
 use std::borrow::Cow;
 
-use crate::figures::{self, Figure, Figures, Stand};
+use crate::crumbs::Crumbs;
+use crate::detail::{self, Detail};
+use crate::figures::{self, Figure, Figures, Model, Stand};
 use crate::hardware::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
+use crate::light::{Glow, Lights, Shade};
 use crate::scene::{
-    Cell, PlayerView, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
+    Cell, PlayerView, Scene, SpriteImage, ENEMY_SLOTS, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
     HOSE_SLOTS, PLAYER_SPRITE, ROCK_SLOTS, SKY_BOTTOM, W,
 };
 
@@ -141,6 +144,11 @@ pub(crate) fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+/// The dark floor of a tunnel dug through dirt of this colour.
+pub(crate) fn tunnel_floor(dirt: u32) -> u32 {
+    scale_rgb(mix_rgb(dirt, 0x201810, 0.5), 0.45)
+}
+
 // ------------------------------------------------------------ widescreen 2D
 
 /// Draws the untouched 224x288 arcade frame in the middle of a 16:9 frame and
@@ -199,6 +207,8 @@ pub struct Heightfield {
     pub hide_text: bool,
     /// Leave rocks out of the ground because they are drawn as figures.
     pub solid_rocks: bool,
+    /// Finer dirt in small cubes, drawn in place of the plain surfaces.
+    pub detail: Option<Box<Detail>>,
 }
 
 /// Surface kinds that take their colour from the background picture.
@@ -228,6 +238,7 @@ impl Heightfield {
             hd_bg: None,
             hide_text: false,
             solid_rocks: false,
+            detail: None,
         }
     }
 
@@ -254,7 +265,7 @@ impl Heightfield {
                 };
                 let (mut h, mut c) = match cell {
                     Cell::Dirt => (dirt_height, bg),
-                    Cell::Tunnel => (0.0, scale_rgb(mix_rgb(bg, 0x201810, 0.5), 0.45)),
+                    Cell::Tunnel => (0.0, tunnel_floor(bg)),
                     Cell::Sky => (0.0, bg),
                     // Message letters lie flat on the remembered ground.
                     Cell::Text if scene.bg_enabled => {
@@ -301,6 +312,14 @@ impl Heightfield {
         }
     }
 
+    /// Brings the finer dirt, if it is on, in step with the cells.
+    pub fn refine(&mut self) {
+        if let Some(mut detail) = self.detail.take() {
+            detail.update(self);
+            self.detail = Some(detail);
+        }
+    }
+
     /// Flattens the square Dig Dug stands in. He always stands in dug
     /// space, but his body hides the tunnel tiles under him, so the
     /// first-person eye must never end up inside a wall.
@@ -335,7 +354,7 @@ impl Heightfield {
         let c = *bg.get(by * W * k + bx)?;
         match self.kind[cell] {
             Surface::Dirt | Surface::Sky => Some(c),
-            Surface::Tunnel => Some(scale_rgb(mix_rgb(c, 0x201810, 0.5), 0.45)),
+            Surface::Tunnel => Some(tunnel_floor(c)),
             Surface::Other => None,
         }
     }
@@ -619,7 +638,11 @@ pub fn render_heightfield(
                 for (i, (c, d)) in colour.chunks_mut(h).zip(dep.chunks_mut(h)).enumerate() {
                     c.copy_from_slice(gradient);
                     d.fill(f32::INFINITY);
-                    render_column(hf, cam, c, d, w, h, fog, t * chunk + i);
+                    let col = t * chunk + i;
+                    match &hf.detail {
+                        Some(fine) => detail::render_column(fine, hf, cam, c, d, w, h, fog, col),
+                        None => render_column(hf, cam, c, d, w, h, fog, col),
+                    }
                 }
             });
         }
@@ -1313,6 +1336,9 @@ struct Stance {
 
 // ------------------------------------------------------------- view state
 
+/// Sprite slots of Fygar's fire.
+const FIRE_SLOTS: std::ops::RangeInclusive<usize> = 18..=28;
+
 /// Default largest 3D frame; bigger windows stretch it. `set_max_size`
 /// raises it (for example to 3840x2160 with `--3d-4k`).
 pub const MAX_3D_W: usize = 1920;
@@ -1351,6 +1377,8 @@ pub struct ModeRenderer {
     /// Draw characters and rocks as solid voxel figures (V), or as their
     /// flat pictures.
     pub voxel_figures: bool,
+    /// Finer dirt and rocks, soft shadows and glow (N), or the plain cubes.
+    pub detailed: bool,
     /// Pixels at the left, top, right and bottom that a phone's notch or
     /// corners may cover; the score and map keep out of them.
     pub insets: [usize; 4],
@@ -1359,6 +1387,7 @@ pub struct ModeRenderer {
     stances: Vec<Stance>,
     /// The scene update and mode the terrain was last built for.
     built: Option<(u64, ViewMode)>,
+    crumbs: Crumbs,
 }
 
 /// Everything one 3D frame shows, for either renderer. Overlays go on top.
@@ -1372,6 +1401,8 @@ pub struct Plan<'a> {
     pub sprites: Vec<Billboard<'a>>,
     /// Solid voxel figures.
     pub figures: Vec<Figure>,
+    /// Shadows and glows on the ground; does nothing to plain dirt.
+    pub lights: Lights,
     pub overlays: Vec<Overlay>,
     /// The terrain was rebuilt since the last frame.
     pub terrain_changed: bool,
@@ -1412,6 +1443,8 @@ impl ModeRenderer {
             figures: Figures::default(),
             stances: Vec::new(),
             built: None,
+            detailed: false,
+            crumbs: Crumbs::default(),
         }
     }
 
@@ -1603,6 +1636,11 @@ impl ModeRenderer {
         let first_person = mode == ViewMode::FirstPerson;
         let chase = mode == ViewMode::ThirdPerson;
         let built = Some((scene.generation, mode));
+        if self.detailed != self.hf.detail.is_some() {
+            self.hf.detail = self.detailed.then(Box::default);
+            self.crumbs = Crumbs::default();
+            (self.built, self.terrain_cache) = (None, None);
+        }
         let terrain_changed = !reuse || self.built != built;
         if terrain_changed {
             // Rocks fall between ticks too, but in the voxel views they are
@@ -1614,6 +1652,10 @@ impl ModeRenderer {
                 let wy = pl.cy - FIELD_TOP as f32;
                 self.hf.clear_around(pl.cx, wy, 7.0);
                 self.hf.cut_ahead(pl.cx, wy, yaw_for_facing(pl.facing));
+            }
+            self.hf.refine();
+            if self.detailed {
+                self.crumbs.notice(scene, &self.hf);
             }
             self.built = built;
         }
@@ -1695,7 +1737,7 @@ impl ModeRenderer {
                 upright_player: chase,
             };
         }
-        let (solid, drawn) = if self.voxel_figures {
+        let (mut solid, drawn) = if self.voxel_figures {
             self.stand_figures(scene, prev, &cam, &style, &offsets)
         } else {
             (Vec::new(), Vec::new())
@@ -1709,6 +1751,19 @@ impl ModeRenderer {
             _ => ROCK_SLOTS.contains(&slot),
         };
         let sprites = place_billboards(scene, &self.hf, &cam, w, &style, &skip, &offsets);
+        let mut lights = Lights::default();
+        if let Some(detail) = &self.hf.detail {
+            lights = self.lights(scene, &offsets);
+            for figure in &mut solid {
+                figure.tint = lights.on_figure([figure.at[0], figure.at[1], figure.at[2] + 5.0]);
+            }
+            solid.push(Figure::loose(0, detail.roots.clone()));
+            self.crumbs.step(self.frame_dt, &self.hf);
+            if !self.crumbs.is_empty() {
+                let faces = self.crumbs.faces(&cam, fog);
+                solid.push(Figure::loose(1, std::sync::Arc::new(Model { faces })));
+            }
+        }
         let mut overlays = Vec::new();
         if first_person {
             let firing = scene.player.is_some_and(|pl| pl.harpoon);
@@ -1727,9 +1782,60 @@ impl ModeRenderer {
             fog,
             sprites,
             figures: solid,
+            lights,
             overlays,
             terrain_changed,
         }
+    }
+
+    /// The shadows of the characters and rocks, the light Dig Dug carries,
+    /// and the glow of fire.
+    fn lights(&self, scene: &Scene, offsets: &[(f32, f32)]) -> Lights {
+        let first_person = self.mode == ViewMode::FirstPerson;
+        let mut lights = Lights { ambient: if first_person { 0.66 } else { 1.0 }, ..Lights::default() };
+        let mut fire: Vec<(f32, f32)> = Vec::new();
+        for (i, s) in scene.sprites.iter().enumerate() {
+            let (ox, oy) = offsets.get(i).copied().unwrap_or((0.0, 0.0));
+            let (cx, cy) = s.center();
+            let (x, y) = (cx + ox, cy + oy - FIELD_TOP as f32);
+            if !(0.0..FIELD_ROWS as f32).contains(&y) || !scene.bg_enabled {
+                continue;
+            }
+            if FIRE_SLOTS.contains(&s.slot) && (0x2C..=0x31).contains(&s.code) {
+                fire.push((x, y));
+            }
+            let (player, rock) = (s.slot == PLAYER_SPRITE, figures::is_rock(s));
+            // Eyes in the dirt throw no shadow.
+            let enemy = ENEMY_SLOTS.contains(&s.slot) && !(0x28..=0x2B).contains(&s.code);
+            if !(rock || enemy || (player && !first_person)) || lights.shades.len() >= crate::light::MAX_SHADES {
+                continue;
+            }
+            let stance = self.stances.iter().find(|t| t.slot == s.slot).filter(|_| self.voxel_figures);
+            let base = stance.map_or_else(|| self.hf.terrain_height(x, y), |t| t.base);
+            let scale = if first_person { BILLBOARD_SCALE } else { 1.0 };
+            let (wide, tall) = (s.w.max(12) as f32 * scale, s.h as f32 * scale);
+            let (radius, reach, strength) = match s.code {
+                0x75 if rock => (8.5, 1.0, 0.35),
+                _ if rock => (9.5, 9.0, 0.62),
+                _ => (wide * 0.52, tall * 0.40, 0.58),
+            };
+            lights.shades.push(Shade { at: [x, y, base], throw: [0.86 * reach, 0.5 * reach], radius, strength });
+        }
+        if let Some(p) = self.eased_player.filter(|_| scene.bg_enabled) {
+            let at = [p.cx, p.cy - FIELD_TOP as f32, if first_person { 7.0 } else { 4.0 }];
+            // Fades away on the surface, where there is daylight.
+            let deep = ((p.cy - SKY_BOTTOM as f32) / 24.0).clamp(0.0, 1.0);
+            let (radius, k) = if first_person { (64.0, 0.50) } else { (34.0, 0.85) };
+            lights.glows.push(Glow { at, radius, rgb: [k * deep, 0.82 * k * deep, 0.56 * k * deep], over: 0.0 });
+        }
+        if !fire.is_empty() {
+            let n = fire.len() as f32;
+            let (x, y) = fire.iter().fold((0.0, 0.0), |a, f| (a.0 + f.0 / n, a.1 + f.1 / n));
+            let flicker = 1.0 + 0.12 * (self.clock * 0.9).sin() + 0.08 * (self.clock * 2.3).sin();
+            let rgb = [1.7, 0.78, 0.22].map(|v| v * flicker);
+            lights.glows.push(Glow { at: [x, y, 5.0], radius: 26.0 + 6.0 * n, rgb, over: 0.25 });
+        }
+        lights
     }
 
     /// Stands every character with a figure in the scene, turned the way it
@@ -1877,6 +1983,9 @@ impl ModeRenderer {
                     });
                 }
             }
+        }
+        if self.hf.detail.is_some() {
+            plan.lights.paint(&plan.cam, self.hf.dirt, out, &self.depth, w, h);
         }
         draw_hose(&plan.hose, out, &self.depth, w, h);
         figures::draw(&plan.figures, &plan.cam, out, &mut self.depth, w, h, plan.fog);
@@ -2076,6 +2185,41 @@ mod tests {
             assert_eq!((w, h), r.frame_size());
             let lit = out[..w * h].iter().filter(|&&p| p != 0).count();
             assert!(lit > w * h / 2, "{mode:?} lit only {lit} pixels");
+        }
+    }
+
+    #[test]
+    fn detailed_views_are_lit_and_leave_the_terrain_alone() {
+        let mut scene = synthetic_scene();
+        scene.sprites[1].slot = 30;
+        scene.sprites[1].code = 0x1E;
+        let arcade = vec![0x404040u32; W * H];
+        let mut out = vec![0u32; 640 * 360];
+        for mode in [ViewMode::Voxel, ViewMode::FirstPerson, ViewMode::ThirdPerson] {
+            // On the title screens there is no dirt.
+            for dirt in [true, false] {
+                scene.bg_enabled = dirt;
+                let make = |detailed| {
+                    let mut r = ModeRenderer::new(mode);
+                    r.voxel_camera = VoxelCamera::Follow;
+                    r.set_output_size(640, 360);
+                    r.detailed = detailed;
+                    r
+                };
+                let (mut plain, mut fine) = (make(false), make(true));
+                plain.render(&scene, &arcade, &mut out);
+                let before = out.clone();
+                fine.render(&scene, &arcade, &mut out);
+                assert!(plain.hf.height == fine.hf.height && plain.hf.kind == fine.hf.kind);
+                assert!(out != before);
+                assert!(out.iter().filter(|p| **p != 0).count() > out.len() / 2);
+                // Switched off again, it draws just what the plain one does.
+                fine.detailed = false;
+                fine.render(&scene, &arcade, &mut out);
+                let mut again = before;
+                plain.render(&scene, &arcade, &mut again);
+                assert!(out == again, "{mode:?}");
+            }
         }
     }
 

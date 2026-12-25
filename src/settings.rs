@@ -36,6 +36,8 @@ pub struct Settings {
     pub follow_zoom: f32,
     pub chase_zoom: f32,
     pub figures: bool,
+    /// Finer dirt and rocks, soft shadows and glow in the 3D views.
+    pub detail: bool,
     pub map: bool,
     pub turn_controls: bool,
     pub fullscreen: bool,
@@ -58,6 +60,7 @@ impl Default for Settings {
             follow_zoom: 1.0,
             chase_zoom: 1.0,
             figures: true,
+            detail: true,
             map: true,
             turn_controls: true,
             fullscreen: false,
@@ -106,6 +109,7 @@ impl Settings {
                 "follow_zoom" => s.follow_zoom = zoom(s.follow_zoom),
                 "chase_zoom" => s.chase_zoom = zoom(s.chase_zoom),
                 "figures" => s.figures = on(s.figures),
+                "detail" => s.detail = on(s.detail),
                 "map" => s.map = on(s.map),
                 "turn_controls" => s.turn_controls = on(s.turn_controls),
                 "fullscreen" => s.fullscreen = on(s.fullscreen),
@@ -133,6 +137,7 @@ impl Settings {
             ("follow_zoom", format!("{:.2}", self.follow_zoom)),
             ("chase_zoom", format!("{:.2}", self.chase_zoom)),
             ("figures", on(self.figures).into()),
+            ("detail", on(self.detail).into()),
             ("map", on(self.map).into()),
             ("turn_controls", on(self.turn_controls).into()),
             ("fullscreen", on(self.fullscreen).into()),
@@ -163,6 +168,7 @@ impl Settings {
         r.fullscreen = self.fullscreen;
         r.voxel_camera = self.camera;
         r.voxel_figures = self.figures;
+        r.detailed = self.detail;
         r.show_map = self.map;
         r.relative_controls = self.turn_controls;
         r.aim_zoom(self.follow_zoom, self.chase_zoom);
@@ -221,6 +227,7 @@ mod tests {
             camera: VoxelCamera::Follow,
             chase_zoom: 2.25,
             figures: false,
+            detail: false,
             fps: 144,
             volume: 3,
             lives: 3,
