@@ -42,7 +42,8 @@ fn snapshot_modes(machine: &mut DigDugMachine) {
     let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut scene = Scene::new();
     let mut wide = WidePresenter::new(false);
-    let mut out = vec![0u32; VIEW3D_W * VIEW3D_H];
+    let (shot_w, shot_h) = (1280usize, 720usize);
+    let mut out = vec![0u32; shot_w * shot_h];
     let dir = Path::new("screenshots");
     std::fs::create_dir_all(dir).expect("create screenshots folder");
     // Inputs follow the headless test: coin, start, then dig right and down.
@@ -89,6 +90,7 @@ fn snapshot_modes(machine: &mut DigDugMachine) {
         for (name, mode, cam) in views {
             let mut r = ModeRenderer::new(mode);
             r.voxel_camera = cam;
+            r.set_output_size(shot_w, shot_h);
             let (w, h) = r.render(&scene, &arcade_fb[..], &mut out);
             save_png(
                 &dir.join(format!("frame{f}_{name}.png")),
@@ -118,7 +120,7 @@ fn show_frame(
     wide: &mut WidePresenter,
     renderer: &mut ModeRenderer,
     scene: &mut Scene,
-    mode_fb: &mut [u32],
+    mode_fb: &mut Vec<u32>,
     show_telemetry: bool,
 ) {
     match renderer.mode {

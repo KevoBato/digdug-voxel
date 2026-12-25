@@ -22,7 +22,7 @@ fn main() {
     }
     let out_dir = Path::new("screenshots");
     std::fs::create_dir_all(out_dir).unwrap();
-    let mut buf = vec![0u32; 960 * 540];
+    let mut buf = vec![0u32; 1280 * 720];
     let shots: [(&str, ViewMode, VoxelCamera, f32); 6] = [
         (
             "preview_classic",
@@ -65,6 +65,7 @@ fn main() {
         let mut r = ModeRenderer::new(mode);
         r.voxel_camera = cam;
         r.orbit_yaw = yaw;
+        r.set_output_size(1280, 720);
         let (w, h) = r.render(&scene, &arcade, &mut buf);
         let path = out_dir.join(format!("{name}.png"));
         save_png(&path, &buf[..w * h], w, h).unwrap();
