@@ -1276,6 +1276,8 @@ pub struct ModeRenderer {
     pub voxel_camera: VoxelCamera,
     pub orbit_yaw: f32,
     pub show_map: bool,
+    /// Score, lives and map; off where there is no arcade picture.
+    pub show_hud: bool,
     pub relative_controls: bool,
     hf: Heightfield,
     depth: Vec<f32>,
@@ -1337,6 +1339,7 @@ impl ModeRenderer {
             voxel_camera: VoxelCamera::Overview,
             orbit_yaw: 0.0,
             show_map: true,
+            show_hud: true,
             relative_controls: true,
             hf: Heightfield::new(),
             depth: Vec::new(),
@@ -1632,7 +1635,9 @@ impl ModeRenderer {
             pump_overlays(&mut overlays, w, h, firing, self.clock as u32);
         }
         message_overlays(scene, on_screen_text, &mut overlays, w, h);
-        self.hud_overlays(&mut overlays, w, h);
+        if self.show_hud {
+            self.hud_overlays(&mut overlays, w, h);
+        }
         Plan {
             width: w,
             height: h,

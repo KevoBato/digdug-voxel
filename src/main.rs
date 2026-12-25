@@ -298,8 +298,8 @@ fn show_frame(
 fn missing_roms(err: &str) -> DigDugRoms {
     eprintln!("\n[ERROR] {err}");
     // Must come before any window, so the game's own isn't rescaled.
-    monitor_size();
-    rom_prompt::ask().unwrap_or_else(|| std::process::exit(1))
+    let screen = monitor_size();
+    rom_prompt::ask(screen).unwrap_or_else(|| std::process::exit(1))
 }
 
 #[cfg(not(windows))]

@@ -21,6 +21,7 @@ pub mod rom;
 pub mod scene;
 pub mod scene_dump;
 pub mod settings;
+pub mod setup_screen;
 pub mod symbols;
 pub mod terrain_mesh;
 pub mod texture_pack;

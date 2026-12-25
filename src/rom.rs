@@ -86,6 +86,13 @@ pub fn install_zip(zip: &[u8], folder: &Path) -> Result<(), String> {
         chips.push((chip, data));
     }
     let missing: Vec<_> = CHIPS.iter().map(|c| c.0).filter(|c| !chips.iter().any(|have| have.0 == *c)).collect();
+    if missing.len() > 4 {
+        return Err(format!(
+            "The zip lacks {} of the {} ROM files. The MAME Rev 2 set is needed.",
+            missing.len(),
+            CHIPS.len()
+        ));
+    }
     if !missing.is_empty() {
         return Err(format!("The zip has no {}. The Rev 2 set is needed.", missing.join(", ")));
     }

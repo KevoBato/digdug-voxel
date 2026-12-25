@@ -1,32 +1,69 @@
 //! Asks for `digdug.zip` on Windows when the game starts without its ROMs.
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
 
+use digdug_re::menu::Presses;
+use digdug_re::pad::Pads;
 use digdug_re::rom::{install_zip, DigDugRoms};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use digdug_re::setup_screen::{Choice, SetupScreen, HEIGHT, WIDTH};
+use minifb::{MouseButton, MouseMode, Window, WindowOptions};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
 };
-use windows_sys::Win32::UI::Controls::{TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CLOSE_BUTTON};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_ICONINFORMATION, MB_OKCANCEL};
-
-const CHOOSE: i32 = 100;
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
-}
 
 /// Keeps asking until a good zip is chosen, or returns None if the player
 /// gives up. The ROMs are kept beside the program, so it only asks once.
-pub fn ask() -> Option<DigDugRoms> {
+/// `screen` is the size of the monitor.
+pub fn ask(screen: (usize, usize)) -> Option<DigDugRoms> {
     let folder = std::env::current_exe().ok()?.parent()?.join("roms").join("extracted");
-    let mut heading = "Dig Dug needs your arcade ROMs";
-    let mut text = "Choose your digdug.zip (the MAME set, Rev 2) to begin. You only need to do this once.".to_string();
-    while choose_pressed(heading, &text) {
-        let Some(zip) = pick_zip() else { continue };
-        match install(&zip, &folder) {
-            Ok(roms) => return Some(roms),
-            Err(e) => (heading, text) = ("That file didn't work", e),
+    // Whole multiples keep the letters sharp.
+    let times = (screen.1 * 7 / 10 / HEIGHT).max(1);
+    let (w, h) = (WIDTH * times, HEIGHT * times);
+    let options = WindowOptions { scale_mode: minifb::ScaleMode::AspectRatioStretch, ..WindowOptions::default() };
+    let mut window = match Window::new("Dig Dug", w, h, options) {
+        Ok(window) => window,
+        Err(e) => {
+            eprintln!("Could not open a window to ask for digdug.zip: {e}");
+            return None;
+        }
+    };
+    window.set_position((screen.0.saturating_sub(w) / 2) as isize, (screen.1.saturating_sub(h) / 2) as isize);
+    window.set_target_fps(60);
+
+    let pads = Pads::new();
+    let (mut setup, mut presses) = (SetupScreen::new(), Presses::default());
+    let mut picture = vec![0u32; WIDTH * HEIGHT];
+    let (mut last_mouse, mut last_click, mut way) = (None, true, 0);
+    while window.is_open() {
+        let pad = pads.state();
+        setup.draw(pad.kind.map(|k| k.label()), &mut picture);
+        window.update_with_buffer(&picture, WIDTH, HEIGHT).ok()?;
+
+        way = pad.direction(way, 0.5);
+        let held = if window.is_active() { crate::menu_keys(&window, &pad, way) } else { 0 };
+        let mut choice = setup.press(presses.of(held, 1.0 / 60.0));
+        let click = window.get_mouse_down(MouseButton::Left);
+        let mouse = window.get_mouse_pos(MouseMode::Discard).map(|(x, y)| (x as i32, y as i32));
+        // A resting mouse leaves the line to the keys.
+        if let Some((x, y)) = mouse.filter(|_| mouse != last_mouse || click) {
+            let at = (x / times as i32, y / times as i32);
+            choice = setup.point(at, click && !last_click).or(choice);
+        }
+        (last_mouse, last_click) = (mouse, click);
+
+        match choice {
+            Some(Choice::Quit) => return None,
+            Some(Choice::ChooseZip) => {
+                if let Some(zip) = pick_zip(window.get_window_handle()) {
+                    match install(&zip, &folder) {
+                        Ok(roms) => return Some(roms),
+                        Err(e) => setup.refuse(&e),
+                    }
+                }
+                // Whatever closed the file box must not count here too.
+                last_click = true;
+            }
+            None => {}
         }
     }
     None
@@ -38,54 +75,20 @@ fn install(zip: &Path, folder: &Path) -> Result<DigDugRoms, String> {
     DigDugRoms::load_from_extracted_dir(folder)
 }
 
-/// Shows the message with a "Choose digdug.zip" button. True if pressed.
-fn choose_pressed(heading: &str, text: &str) -> bool {
-    type TaskDialog =
-        unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
-    let (title, choose) = (wide("Dig Dug"), wide("Choose digdug.zip"));
-    let (heading_w, text_w) = (wide(heading), wide(text));
-    let buttons = [TASKDIALOG_BUTTON { nButtonID: CHOOSE, pszButtonText: choose.as_ptr() }];
-    // SAFETY: every string and the buttons outlive the calls, and the type
-    // matches the documented TaskDialogIndirect.
-    unsafe {
-        let mut config: TASKDIALOGCONFIG = std::mem::zeroed();
-        config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
-        config.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-        config.pszWindowTitle = title.as_ptr();
-        config.pszMainInstruction = heading_w.as_ptr();
-        config.pszContent = text_w.as_ptr();
-        config.cButtons = 1;
-        config.pButtons = buttons.as_ptr();
-        config.nDefaultButton = CHOOSE;
-        // Looked up by name, as the oldest dialog library lacks it.
-        let library = LoadLibraryW(wide("comctl32.dll").as_ptr());
-        if !library.is_null() {
-            if let Some(found) = GetProcAddress(library, c"TaskDialogIndirect".as_ptr().cast()) {
-                let show: TaskDialog = std::mem::transmute(found);
-                let mut pressed = 0;
-                if show(&config, &mut pressed, null_mut(), null_mut()) == 0 {
-                    return pressed == CHOOSE;
-                }
-            }
-        }
-        let plain = wide(&format!("{heading}\n\n{text}\n\nPress OK to choose the file."));
-        MessageBoxW(null_mut(), plain.as_ptr(), title.as_ptr(), MB_ICONINFORMATION | MB_OKCANCEL) == IDOK
-    }
-}
-
-fn pick_zip() -> Option<PathBuf> {
+fn pick_zip(owner: *mut c_void) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (title, filter) = (wide("Choose digdug.zip"), wide("Zip files\0*.zip\0"));
     let mut file = vec![0u16; 32768];
     // SAFETY: the buffers outlive the call and `nMaxFile` is the real size.
     let chosen = unsafe {
         let mut open: OPENFILENAMEW = std::mem::zeroed();
         open.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        open.hwndOwner = owner as _;
         open.lpstrFilter = filter.as_ptr();
         open.lpstrFile = file.as_mut_ptr();
         open.nMaxFile = file.len() as u32;
         open.lpstrTitle = title.as_ptr();
-        open.lpstrInitialDir = null();
         open.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
         GetOpenFileNameW(&mut open) != 0
     };

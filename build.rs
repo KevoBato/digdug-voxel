@@ -1,5 +1,5 @@
-//! Asks Windows for its current dialog style, which the ROM prompt needs for
-//! a button with its own words.
+//! Asks Windows for its current button style in the box that picks
+//! `digdug.zip`.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v == value);

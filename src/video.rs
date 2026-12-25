@@ -1047,7 +1047,7 @@ fn glyph_8x12(ch: char) -> [u8; 12] {
 }
 
 /// Clean 5x7 uppercase/symbol bitmap font used at 2x scale for the main banner.
-fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
