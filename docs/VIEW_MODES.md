@@ -114,3 +114,18 @@ cargo run --locked --release --bin digdug -- --texture-pack packs\scale4x --snap
 The 3D views draw at the window size up to 1920x1080. Add `--3d-4k` to allow
 up to 3840x2160; the CPU renderer is several times slower there.
 
+## Frame rate
+
+The game itself always runs at the arcade's 60 ticks a second, and sound is
+fed once per tick, so speed and timing never change. Drawing is separate:
+
+- `--fps unlimited` (the default) draws as fast as the computer can;
+  `--fps 144` (or any number) caps it. minifb's own 60 fps limit is off.
+- The 3D views place the camera and characters between ticks by how far
+  into the next tick each frame is, so frames beyond 60 are smoother, not
+  repeats. The 2D views show each tick exactly as the arcade drew it.
+- F10 (or `--show-fps`) shows the frame rate on screen and the frame and
+  game-tick rates in the title bar.
+- The voxel overview reuses its terrain picture while the terrain hasn't
+  changed (walking in dug tunnels), and redraws only the characters.
+

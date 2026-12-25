@@ -2,6 +2,7 @@ pub mod audio;
 pub mod decomp;
 pub mod disasm;
 pub mod display;
+pub mod frame_clock;
 pub mod hardware;
 pub mod hd;
 pub mod hd3d;
