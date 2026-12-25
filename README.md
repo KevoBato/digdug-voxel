@@ -32,6 +32,12 @@ The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/dec
 | `--fullscreen` | Borderless full screen on the primary monitor, with the dirt art continued to the sides |
 | `--window-size 1280x720` | The same widescreen view in a resizable window |
 | `--integer-scale` | Whole-number scaling only (black bars above and below on 1080p) |
+| `--texture-pack FOLDER` | Replace the art in the widescreen view with high-resolution PNGs |
+
+To make a pack, run `digdug --dump-art art_dump`, then replace the PNGs with larger ones of the same
+name; `manifest.json` in the dump explains the names. `digdug --upscale-art art_dump texture_packs/scale4x`
+makes a simple 4x pack for testing. Dumps and packs made from them contain copyrighted art, so both
+folders are ignored by Git.
 
 The widescreen view has no inspector panel. `--dump-scene FRAMES` prints the decoded scene as JSON
 without opening a window; see [`src/scene_dump.rs`](src/scene_dump.rs) for its options.
