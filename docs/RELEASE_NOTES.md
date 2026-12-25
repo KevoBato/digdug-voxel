@@ -1,8 +1,13 @@
-Dig Dug with 3D views, now on Windows and iPhone.
+Dig Dug with 3D views, now on Windows, Linux and iPhone.
 
 An unofficial fan project, not affiliated with or endorsed by Bandai Namco.
 
 **You need your own ROMs.** Nothing here includes them: use your MAME `digdug.zip` (Rev 2).
+
+## New in this version
+
+- A Linux AppImage with sound, controllers, full screen and graphics card drawing, for desktops and Batocera
+- It finds `digdug.zip` in Batocera's `mame` or `fbneo` folder, or asks for it
 
 ## New in v0.4.2
 
@@ -25,4 +30,5 @@ An unofficial fan project, not affiliated with or endorsed by Bandai Namco.
 
 - **Windows:** `digdug-windows-x86_64.exe`. Put it in a folder of its own, such as in Documents, and run it. It asks for `digdug.zip` when it first starts.
 - **iPhone:** `digdug-iphone.ipa`, for iOS 15 or later. It is unsigned, so install it with a sideloading app such as iloader. It asks for `digdug.zip` when it first starts.
-- **Mac and Linux:** built and tested automatically, but not tried by hand. They have no sound or controller support, and draw on the processor.
+- **Linux and Batocera:** `digdug-linux-x86_64.AppImage`, for 64-bit Intel and AMD computers. See the README for how to set it up.
+- **Mac:** built and tested automatically, but not tried by hand. It has no sound or controller support, and draws on the processor.

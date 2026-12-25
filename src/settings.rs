@@ -1,12 +1,25 @@
 //! Settings the in-game menu changes, kept in `digdug-settings.txt` beside
-//! the game as plain `name = value` lines.
-use std::path::Path;
+//! the game (on Linux, in the user's data folder) as plain `name = value` lines.
+use std::path::{Path, PathBuf};
 
 use crate::frame_clock::FrameCap;
 use crate::hardware::DigDugMachine;
 use crate::modes::{ModeRenderer, ViewMode, VoxelCamera, Zoom};
 
 pub const FILE: &str = "digdug-settings.txt";
+
+/// Where settings are kept unless `--settings` says otherwise.
+pub fn default_file() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let folder = crate::linux::data_dir();
+        // If this fails, saving says why.
+        let _ = std::fs::create_dir_all(&folder);
+        folder.join(FILE)
+    }
+    #[cfg(not(target_os = "linux"))]
+    PathBuf::from(FILE)
+}
 
 /// Frame rates the menu offers; 0 is unlimited.
 pub const FRAME_RATES: [u32; 7] = [0, 60, 90, 120, 144, 165, 240];

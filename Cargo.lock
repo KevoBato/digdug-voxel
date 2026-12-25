@@ -48,6 +48,7 @@ version = "0.4.2"
 dependencies = [
  "minifb",
  "windows-sys 0.59.0",
+ "x11-dl",
 ]
 
 [[package]]

@@ -40,6 +40,9 @@ pub struct DigDugRoms {
     pub sprites_decoded: Vec<[[u8; 16]; 16]>,
 }
 
+/// How the error begins when there are no ROMs at all, rather than bad ones.
+pub const NOT_FOUND: &str = "Could not find";
+
 /// Every file of the set, with its size.
 const CHIPS: [(&str, usize); 18] = [
     ("dd1a.1", 0x1000), ("dd1a.2", 0x1000), ("dd1a.3", 0x1000), ("dd1a.4", 0x1000), ("dd1a.5", 0x1000),
@@ -49,7 +52,7 @@ const CHIPS: [(&str, usize); 18] = [
 ];
 
 /// Reads the ROM files out of a `digdug.zip` and writes them to `folder`,
-/// where phones have no `tar` to do it. Nothing is written unless all are there.
+/// since phones and many Linux systems have no program to do it. Nothing is written unless all are there.
 pub fn install_zip(zip: &[u8], folder: &Path) -> Result<(), String> {
     let number = |at: usize, n: usize| -> Result<usize, String> {
         let bytes = zip.get(at..at + n).ok_or("The zip file is damaged.")?;
@@ -103,11 +106,39 @@ pub fn install_zip(zip: &[u8], folder: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Looks for `digdug.zip` in `folders` and Batocera's own, and installs the
+/// first good one in the data folder. Gives the ROMs' folder, or what was
+/// wrong with the last zip, or None if there was none.
+#[cfg(target_os = "linux")]
+fn install_found_zip(folders: &[PathBuf]) -> Option<Result<PathBuf, String>> {
+    let target = crate::linux::data_dir().join("roms").join("extracted");
+    let batocera = crate::linux::BATOCERA_ROMS.map(|f| Path::new(f).join("digdug.zip"));
+    let own = folders.iter().flat_map(|f| [f.join("digdug.zip"), f.join("roms").join("digdug.zip")]);
+    let mut problem = None;
+    for zip in own.chain(batocera).filter(|z| z.is_file()) {
+        let bytes = fs::read(&zip).map_err(|e| format!("Could not read the file: {e}"));
+        match bytes.and_then(|b| install_zip(&b, &target)) {
+            Ok(()) => {
+                println!("Using the ROMs in {}", zip.display());
+                return Some(Ok(target));
+            }
+            Err(e) => {
+                eprintln!("digdug: {}: {e}", zip.display());
+                problem = Some(Err(e));
+            }
+        }
+    }
+    problem
+}
+
 impl DigDugRoms {
     /// Locates the ROM directory by checking `base_dir`, `./roms`, `./`, and walking up from
     /// `std::env::current_exe()`. If `digdug.zip` is found next to the executable or in the
     /// working directory, it is automatically extracted into `roms/extracted/`.
-    fn resolve_rom_dir(base_dir: &Path) -> PathBuf {
+    ///
+    /// Linux also looks in the data folder, beside the AppImage and in Batocera's ROM folders,
+    /// and extracts into the data folder.
+    fn resolve_rom_dir(base_dir: &Path) -> Result<PathBuf, String> {
         let mut search_roots: Vec<PathBuf> = Vec::new();
         if let Ok(cwd) = std::env::current_dir() {
             search_roots.push(cwd);
@@ -122,6 +153,9 @@ impl DigDugRoms {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        search_roots.extend(crate::linux::appimage_dir().into_iter().chain([crate::linux::data_dir()]));
+
         // 1. Check for already-extracted ROM files (`dd1a.1`)
         for root in &search_roots {
             for sub in [
@@ -131,12 +165,17 @@ impl DigDugRoms {
                 root.clone(),
             ] {
                 if sub.join("dd1a.1").exists() {
-                    return sub;
+                    return Ok(sub);
                 }
             }
         }
 
         // 2. Check for `digdug.zip` and auto-extract into `roms/extracted/`
+        #[cfg(target_os = "linux")]
+        if let Some(found) = install_found_zip(&search_roots) {
+            return found;
+        }
+        #[cfg(not(target_os = "linux"))]
         for root in &search_roots {
             for zip_candidate in [
                 root.join("digdug.zip"),
@@ -155,7 +194,7 @@ impl DigDugRoms {
                         if status.map(|s| s.success()).unwrap_or(false)
                             && target_dir.join("dd1a.1").exists()
                         {
-                            return target_dir;
+                            return Ok(target_dir);
                         }
                         #[cfg(windows)]
                         {
@@ -171,7 +210,7 @@ impl DigDugRoms {
                             if ps_status.map(|s| s.success()).unwrap_or(false)
                                 && target_dir.join("dd1a.1").exists()
                             {
-                                return target_dir;
+                                return Ok(target_dir);
                             }
                         }
                     }
@@ -179,16 +218,16 @@ impl DigDugRoms {
             }
         }
 
-        base_dir.to_path_buf()
+        Ok(base_dir.to_path_buf())
     }
 
     pub fn load_from_extracted_dir(base_dir: &Path) -> Result<Self, String> {
-        let resolved_dir = Self::resolve_rom_dir(base_dir);
+        let resolved_dir = Self::resolve_rom_dir(base_dir)?;
         let read_chip = |rel: &str, expected_len: usize| -> Result<Vec<u8>, String> {
             let p: PathBuf = resolved_dir.join(rel);
             let data = fs::read(&p).map_err(|e| {
                 format!(
-                    "Could not find '{}' ({}).\n\nTo play Dig Dug, place your legally obtained 'digdug.zip' (or extracted ROM files in 'roms/extracted/') in the same folder as digdug.exe.",
+                    "{NOT_FOUND} '{}' ({}).\n\nTo play Dig Dug, place your legally obtained 'digdug.zip' (or extracted ROM files in 'roms/extracted/') in the same folder as digdug.exe.",
                     p.display(),
                     e
                 )

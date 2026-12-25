@@ -104,12 +104,15 @@ impl Synth {
 pub struct NamcoWsgAudio {
     state: Arc<Mutex<SharedWsgState>>,
     running: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    _player: Option<crate::sdl::Player>,
 }
 
 impl NamcoWsgAudio {
     /// Spawns a dedicated 120 Hz Namco WSG hardware synthesizer thread.
     /// Consumes both 120 Hz Sound CPU NMI register ticks per 60 Hz video frame and keeps
     /// 6 `waveOut` buffers continuously queued so audio never underruns or drops half-frame notes.
+    /// On Linux, SDL has such a thread and asks for the sound.
     pub fn new() -> Self {
         let state = Arc::new(Mutex::new(SharedWsgState {
             tick_queue: VecDeque::with_capacity(12),
@@ -197,7 +200,21 @@ impl NamcoWsgAudio {
         });
         }
 
-        Self { state, running }
+        #[cfg(target_os = "linux")]
+        let _player = match crate::sdl::Player::new(Synth::new(Arc::clone(&state))) {
+            Ok(player) => Some(player),
+            Err(e) => {
+                eprintln!("digdug: no sound: {e}");
+                None
+            }
+        };
+
+        Self {
+            state,
+            running,
+            #[cfg(target_os = "linux")]
+            _player,
+        }
     }
 
     /// A synthesizer for this sound, for systems that ask for samples
@@ -258,7 +275,12 @@ mod tests {
             paused: false,
         };
         let running = Arc::new(AtomicBool::new(true));
-        let mut audio = NamcoWsgAudio { state: Arc::new(Mutex::new(state)), running };
+        let mut audio = NamcoWsgAudio {
+            state: Arc::new(Mutex::new(state)),
+            running,
+            #[cfg(target_os = "linux")]
+            _player: None,
+        };
         let mut regs = [0u8; 32];
         for at in [0x12, 0x17, 0x1D, 0x15, 0x1A, 0x1F] {
             regs[at] = 9;

@@ -1,11 +1,11 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod rom_prompt;
 
 use std::path::Path;
 use std::time::Instant;
 
 use digdug_re::audio::NamcoWsgAudio;
-use digdug_re::display::{monitor_size, set_fullscreen, DisplayOptions, WidePresenter};
+use digdug_re::display::{monitor_size, set_fullscreen, show_scaled, DisplayOptions, WidePresenter, SCALE_MODE};
 use digdug_re::frame_clock::{FpsMeter, FrameCap, FrameClock};
 use digdug_re::gpu::Gpu;
 use digdug_re::hardware::{
@@ -191,8 +191,7 @@ fn show_picture(window: &mut Window, gpu: Option<&mut Gpu>, pixels: &[u32], w: u
             }
             window.update();
         }
-        None => window
-            .update_with_buffer(&pixels[..w * h], w, h)
+        None => show_scaled(window, pixels, w, h)
             .expect("Failed to update window framebuffer"),
     }
 }
@@ -294,15 +293,15 @@ fn show_frame(
 }
 
 /// Asks for the ROMs, where there is a way to; otherwise says what to do.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn missing_roms(err: &str) -> DigDugRoms {
     eprintln!("\n[ERROR] {err}");
     // Must come before any window, so the game's own isn't rescaled.
     let screen = monitor_size();
-    rom_prompt::ask(screen).unwrap_or_else(|| std::process::exit(1))
+    rom_prompt::ask(screen, err).unwrap_or_else(|| std::process::exit(1))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn missing_roms(err: &str) -> DigDugRoms {
     eprintln!(
         "\n[ERROR] {err}\n\nHow to fix:\n\
@@ -384,6 +383,10 @@ fn menu_keys(window: &Window, pad: &PadState, way: u32) -> u32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // The game takes no typed text, and minifb fails if an input method is
+    // named here but isn't running.
+    #[cfg(target_os = "linux")]
+    std::env::set_var("XMODIFIERS", "@im=none");
     let tool = digdug_re::scene_dump::run_from_args(&args[1..]);
     if let Some(code) = tool.or_else(|| digdug_re::texture_pack::run_from_args(&args[1..])) {
         std::process::exit(code);
@@ -415,7 +418,8 @@ fn main() {
 
     // Saved settings first; the command line wins over them.
     let settings_file = args.iter().position(|a| a == "--settings").and_then(|i| args.get(i + 1));
-    let settings_file = settings_file.map_or(Path::new(settings::FILE), Path::new);
+    let settings_file = settings_file.map_or_else(settings::default_file, |f| Path::new(f).to_path_buf());
+    let settings_file = settings_file.as_path();
     let mut settings = Settings::load(settings_file);
     // --fullscreen or --window-size start in the widescreen view, as before.
     if display.widescreen() {
@@ -649,22 +653,35 @@ fn main() {
         )
     };
 
+    // On Linux the window manager fills the screen, once there is a window.
+    let own_popup = display.fullscreen && !cfg!(target_os = "linux");
     let mut window = Window::new(
         &window_title(&renderer),
         window_w,
         window_h,
         WindowOptions {
-            resize: !display.fullscreen,
-            borderless: display.fullscreen,
-            title: !display.fullscreen,
+            resize: !own_popup,
+            borderless: own_popup,
+            title: !own_popup,
             // On Windows this makes a plain popup window with no frame at all.
-            none: display.fullscreen,
+            none: own_popup,
             topmost: false,
-            scale_mode: minifb::ScaleMode::AspectRatioStretch,
+            scale_mode: SCALE_MODE,
             ..WindowOptions::default()
         },
     )
     .expect("Failed to open arcade window");
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(m) = digdug_re::linux::monitor() {
+            let [x, y, ..] = digdug_re::linux::centred(m, window_w as i32, window_h as i32);
+            window.set_position(x as isize, y as isize);
+        }
+        if display.fullscreen {
+            set_fullscreen(window.get_window_handle().cast(), true, &mut None);
+        }
+    }
 
     // The game keeps its own 60 Hz tick (FrameClock); minifb's own rate
     // limit is off so frames are drawn as fast as wanted (`--fps`).
@@ -755,7 +772,13 @@ fn main() {
         t0.elapsed()
     );
 
+    #[cfg(target_os = "linux")]
+    digdug_re::linux::quit_when_asked();
     while window.is_open() {
+        #[cfg(target_os = "linux")]
+        if digdug_re::linux::asked_to_quit() {
+            break;
+        }
         let frame_start = Instant::now();
         let frame_dt = frame_start
             .saturating_duration_since(last_frame)
@@ -840,7 +863,9 @@ fn main() {
             let past_rest = |v: f32| if v.abs() > 0.3 { v } else { 0.0 };
             let mut zoom = 1.0f32;
             if let Some((_, notches)) = window.get_scroll_wheel() {
-                zoom *= 1.15f32.powf(-(notches / 12.0).clamp(-4.0, 4.0));
+                // One step of the wheel: 12 on Windows, 1 on Linux.
+                let step = if cfg!(target_os = "linux") { 1.0 } else { 12.0 };
+                zoom *= 1.15f32.powf(-(notches / step).clamp(-4.0, 4.0));
             }
             // About 4.4 times per second held, whatever the frame rate.
             let glide = 4.4f32.powf(frame_dt.min(0.1));
@@ -895,6 +920,13 @@ fn main() {
             && !settings.fullscreen
             && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
             show_telemetry = !show_telemetry;
+            #[cfg(target_os = "linux")]
+            {
+                let by = TELEMETRY_WINDOW_WIDTH as i32 - ARCADE_WINDOW_WIDTH as i32;
+                let by = if show_telemetry { by } else { -by };
+                let handle = window.get_window_handle() as std::ffi::c_ulong;
+                digdug_re::linux::widen(handle, by, ARCADE_WINDOW_WIDTH as i32);
+            }
             #[cfg(windows)]
             unsafe {
                 use windows_sys::Win32::Foundation::RECT;

@@ -24,6 +24,8 @@ const LETTER: i32 = 8 * K;
 const COLS: usize = 34;
 const PANEL: (i32, i32, i32, i32) = ((WIDTH as i32 - COLS as i32 * LETTER) / 2, 396, COLS as i32 * LETTER, 300);
 const LINES: [(&str, i32); 2] = [("CHOOSE DIGDUG.ZIP", 576), ("QUIT", 618)];
+/// The first line where there is no way to choose a file.
+const LOOK_AGAIN: &str = "LOOK AGAIN";
 /// Lines of message there is room for.
 const MESSAGE_LINES: usize = 4;
 
@@ -45,6 +47,8 @@ pub enum Choice {
 
 pub struct SetupScreen {
     row: usize,
+    /// The first line's text.
+    choose: &'static str,
     heading: String,
     message: String,
     ticks: u32,
@@ -78,6 +82,7 @@ impl SetupScreen {
         renderer.set_output_size(WIDTH, HEIGHT);
         let mut screen = Self {
             row: 0,
+            choose: LINES[0].0,
             heading: "DIG DUG NEEDS YOUR ROMS".into(),
             message: "Choose your digdug.zip to begin. It is the MAME set, Rev 2. You only need to do this once.".into(),
             ticks: 0,
@@ -88,6 +93,18 @@ impl SetupScreen {
         };
         screen.pose();
         screen
+    }
+
+    /// For where the player can't choose a file but can put one in place:
+    /// `message` says where, and the first line is to look for it again.
+    pub fn look_again(message: &str) -> Self {
+        Self { choose: LOOK_AGAIN, message: message.into(), ..Self::new() }
+    }
+
+    /// Says that looking again found nothing. The message stays.
+    pub fn not_found(&mut self) {
+        self.heading = "NO DIGDUG.ZIP THERE YET".into();
+        self.row = 0;
     }
 
     /// Says why the chosen file is no good.
@@ -172,6 +189,7 @@ impl SetupScreen {
             if chosen {
                 text(&mut out, ">", left + LETTER, *y, K, RED);
             }
+            let line = if i == 0 { self.choose } else { line };
             text(&mut out, line, left + 3 * LETTER, *y, K, if chosen { YELLOW } else { WHITE });
         }
         let help = if pad.is_some() { "D-PAD  A CHOOSE" } else { "CLICK, OR ARROWS AND ENTER" };

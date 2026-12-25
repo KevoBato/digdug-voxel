@@ -202,6 +202,47 @@ impl WidePresenter {
     }
 }
 
+/// Shows a finished picture in the window without the graphics card, as large
+/// as fits with its shape kept.
+#[cfg(not(target_os = "ios"))]
+pub fn show_scaled(window: &mut minifb::Window, pixels: &[u32], w: usize, h: usize) -> minifb::Result<()> {
+    // On Linux minifb 0.27 writes outside its picture when it scales one to
+    // fit, so give it one of the window's own size.
+    #[cfg(target_os = "linux")]
+    {
+        let (ww, wh) = window.get_size();
+        if (ww, wh) != (w, h) {
+            return window.update_with_buffer(&fit(pixels, (w, h), (ww, wh)), ww, wh);
+        }
+    }
+    window.update_with_buffer(&pixels[..w * h], w, h)
+}
+
+/// How minifb should scale what `show_scaled` gives it.
+#[cfg(not(target_os = "ios"))]
+pub const SCALE_MODE: minifb::ScaleMode =
+    if cfg!(target_os = "linux") { minifb::ScaleMode::Stretch } else { minifb::ScaleMode::AspectRatioStretch };
+
+/// Scales a picture to fit in `size`, in the middle, with black around it.
+#[cfg(any(test, target_os = "linux"))]
+fn fit(pixels: &[u32], (w, h): (usize, usize), (ww, wh): (usize, usize)) -> Vec<u32> {
+    let k = (ww as f64 / w as f64).min(wh as f64 / h as f64);
+    let place = |window: usize, size: usize| -> Vec<Option<usize>> {
+        let shown = ((size as f64 * k).round() as usize).clamp(1, window.max(1));
+        let start = (window - shown.min(window)) / 2;
+        (0..window).map(|i| i.checked_sub(start).filter(|i| *i < shown).map(|i| i * size / shown)).collect()
+    };
+    let (columns, rows) = (place(ww, w), place(wh, h));
+    let mut out = vec![0; ww * wh];
+    for (line, row) in out.chunks_exact_mut(ww.max(1)).zip(&rows) {
+        let Some(row) = row else { continue };
+        for (pixel, column) in line.iter_mut().zip(&columns) {
+            *pixel = column.map_or(0, |x| pixels[row * w + x]);
+        }
+    }
+    out
+}
+
 /// Primary monitor size in physical pixels. Call before creating any window: it also
 /// stops Windows from rescaling this process on displays set above 100%.
 #[cfg(windows)]
@@ -214,13 +255,20 @@ pub fn monitor_size() -> (usize, usize) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn monitor_size() -> (usize, usize) {
+    let [_, _, w, h] = crate::linux::monitor().unwrap_or([0, 0, 1920, 1080]);
+    (w.max(224) as usize, h.max(288) as usize)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn monitor_size() -> (usize, usize) {
     (1920, 1080)
 }
 
 /// A window's look and place before it filled the screen.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Windowed {
     style: isize,
     rect: [i32; 4],
@@ -267,7 +315,14 @@ pub fn set_fullscreen(window: *mut std::ffi::c_void, on: bool, saved: &mut Optio
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn set_fullscreen(window: *mut std::ffi::c_void, on: bool, saved: &mut Option<Windowed>) {
+    let mut place = saved.take().map(|w| w.rect);
+    crate::linux::set_fullscreen(window as std::ffi::c_ulong, on, &mut place);
+    *saved = place.map(|rect| Windowed { style: 0, rect });
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn set_fullscreen(_: *mut std::ffi::c_void, _: bool, _: &mut Option<Windowed>) {}
 
 #[cfg(test)]
@@ -287,6 +342,18 @@ mod tests {
             assert!(parse(&["--window-size", bad]).is_err(), "{bad}");
         }
         assert!(parse(&["--window-size"]).is_err());
+    }
+
+    #[test]
+    fn a_picture_fits_any_window_with_its_shape_kept() {
+        let picture = [1, 2, 3, 4];
+        assert_eq!(fit(&picture, (2, 2), (2, 2)), picture);
+        assert_eq!(fit(&picture, (2, 2), (4, 2)), [0, 1, 2, 0, 0, 3, 4, 0]);
+        assert_eq!(fit(&picture, (2, 2), (2, 4)), [0, 0, 1, 2, 3, 4, 0, 0]);
+        assert_eq!(fit(&picture, (2, 2), (4, 4)), [1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]);
+        for size in [(1, 1), (1, 500), (333, 7), (0, 0)] {
+            assert_eq!(fit(&picture, (2, 2), size).len(), size.0 * size.1);
+        }
     }
 
     #[test]

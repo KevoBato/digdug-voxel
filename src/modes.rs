@@ -1447,17 +1447,22 @@ impl ModeRenderer {
 
     /// Score, lives and map.
     fn hud_overlays(&self, list: &mut Vec<Overlay>, w: usize, h: usize) {
-        let k = (h / 360).max(1);
         let [left, top, right, bottom] = self.insets;
+        // Some arcade cabinets have an upright screen. There the score must
+        // fit the width, and the map goes below it.
+        let upright = cfg!(target_os = "linux") && h > w;
+        let widest = if upright { w.saturating_sub(16 + left + right) / W } else { usize::MAX };
+        let k = (h / 360).min(widest).max(1);
         // Score along the top, lives and round along the bottom-left.
         let bottom_y = h.saturating_sub(FIELD_TOP * k + 8 + bottom) as i32;
         for (y, row) in [(8 + top as i32, 0), (bottom_y, H - FIELD_TOP)] {
             list.push(Overlay::Strip { x: 8 + left as i32, y, row, rows: FIELD_TOP, scale: k });
         }
         if self.show_map {
-            let ih = h * 193 / 540;
+            let ih = if upright { w / 4 * H / W } else { h * 193 / 540 };
             let iw = ih * W / H;
-            let (x, y) = (w.saturating_sub(iw + 10 + right) as i32, 8 + top as i32);
+            let below = if upright { FIELD_TOP * k + 8 } else { 0 };
+            let (x, y) = (w.saturating_sub(iw + 10 + right) as i32, (8 + top + below) as i32);
             let (iw, ih) = (iw as i32, ih as i32);
             list.push(Overlay::Fill { x, y, w: iw + 2, h: ih + 2, rgb: 0x606070 });
             list.push(Overlay::Map { x: x + 1, y: y + 1, w: iw, h: ih });
@@ -2094,5 +2099,29 @@ mod tests {
         // Screen edges above the horizon are close walls, not far away.
         assert!(depth[5 * VIEW3D_H + 200] < 30.0);
         assert!(depth[(VIEW3D_W - 5) * VIEW3D_H + 200] < 30.0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn score_and_map_fit_an_upright_screen() {
+        let (w, h) = (1080, 1920);
+        let mut list = Vec::new();
+        ModeRenderer::new(ViewMode::Voxel).hud_overlays(&mut list, w, h);
+        let mut score_bottom = 0;
+        for o in &list {
+            match *o {
+                Overlay::Strip { x, y, row, rows, scale } => {
+                    assert!(x as usize + W * scale <= w && y as usize + rows * scale <= h);
+                    if row == 0 {
+                        score_bottom = y + (rows * scale) as i32;
+                    }
+                }
+                Overlay::Map { x, y, w: mw, h: mh } => {
+                    assert!(y > score_bottom && x + mw <= w as i32 && y + mh < h as i32 / 2);
+                }
+                _ => {}
+            }
+        }
+        assert!(score_bottom > 0);
     }
 }

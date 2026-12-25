@@ -4,7 +4,7 @@
 
 <p align="center"><em>An unofficial fan project, not affiliated with or endorsed by Bandai Namco.</em></p>
 
-Play the 1982 arcade classic **Dig Dug** in 3D on Windows and iPhone. Dig through a voxel world, go down the
+Play the 1982 arcade classic **Dig Dug** in 3D on Windows, Linux and iPhone. Dig through a voxel world, go down the
 tunnels in first or third person, or play it the original way. Bring your own `digdug.zip`.
 
 <p align="center">
@@ -19,7 +19,7 @@ tunnels in first or third person, or play it the original way. Bring your own `d
 </p>
 
 - **Five views:** classic, widescreen, voxel, first person and third person, with solid voxel characters
-- **Controllers** on Windows and iPhone, and touch controls on iPhone
+- **Controllers** on Windows, Linux and iPhone, and touch controls on iPhone
 - **In-game menu** for the view, volume, lives, difficulty and more
 - **Support for high-resolution texture packs** (none are included)
 
@@ -34,6 +34,7 @@ You need your own `digdug.zip` (the MAME set, Rev 2). Downloads are on this repo
 
 - **Windows:** put `digdug-windows-x86_64.exe` in a folder of its own, such as in Documents, and run it.
   Choose your `digdug.zip` when it asks. It only asks once.
+- **Linux and Batocera:** see [Linux](#linux).
 - **iPhone:** see [iPhone](#iphone).
 
 Press **`Esc`**, or **Back** on a controller, for the menu, and choose **NEW GAME**. It puts the coins in
@@ -74,7 +75,7 @@ for you.
 | **`F10`** | Show or hide the frame rate |
 | **`F11`** | Full screen |
 
-### Controller (Windows and iPhone)
+### Controller (Windows, Linux and iPhone)
 
 Buttons are named as on an Xbox controller; PlayStation, Nintendo and other controllers use the ones in
 the same places.
@@ -95,7 +96,8 @@ In the menu, **A** chooses and **B** goes back.
 ### The menu
 
 The menu also sets the volume, picture, frame rate limit, lives, difficulty, 3D steering and stick dead
-zone. Lives and difficulty change with the next new game. Settings are kept in `digdug-settings.txt`.
+zone. Lives and difficulty change with the next new game. Settings are kept in `digdug-settings.txt`,
+which on Linux is in `~/.local/share/digdug-voxel`.
 
 ### Command-line options
 
@@ -126,7 +128,7 @@ without opening a window; see [`src/scene_dump.rs`](src/scene_dump.rs) for its o
 
 > **Note:** No copyrighted ROM or PROM data is included in this repository or embedded in compiled binaries. You must supply your own legally obtained **Dig Dug (Rev 2)** arcade ROM set.
 
-On Windows, just start the game: it asks for your `digdug.zip` and remembers the ROMs. You can also
+On Windows and Linux, just start the game: it asks for your `digdug.zip` and remembers the ROMs. You can also
 provide them in either of two ways:
 
 1. **Drop in `digdug.zip` directly:** Place your MAME `digdug.zip` archive in the project root (or in the same folder as the `digdug` executable). On first launch, it will automatically extract the required ROM chips into `roms/extracted/`.
@@ -209,6 +211,37 @@ recording, reports actual gameplay coverage, and explains the measured route dri
 
 ---
 
+## Linux
+
+`digdug-linux-x86_64.AppImage` on the Releases page is for 64-bit Intel and AMD computers with X11 or Wayland
+(through Xwayland). Make it executable and run it:
+
+```sh
+chmod +x digdug-linux-x86_64.AppImage
+./digdug-linux-x86_64.AppImage
+```
+
+It uses a `digdug.zip` in its own folder, or asks for one if it can show a file box (`zenity`, `kdialog` or
+`yad`). It keeps the ROMs and settings in `~/.local/share/digdug-voxel`. If your system has no FUSE, add
+`--appimage-extract-and-run`.
+
+### Batocera
+
+1. Have `digdug.zip` (the MAME set, Rev 2) in the `mame` or `fbneo` ROM folder. The game finds it there.
+2. Put the AppImage in `/userdata/system/add-ons/digdug-voxel/` and make it executable.
+3. Put both files from [`linux/batocera`](linux/batocera) in `/userdata/roms/ports/`, and make the `.sh` one
+   executable.
+4. Choose **Main Menu > Game Settings > Update Gamelists**, then start it from **Ports**.
+
+**Hotkey + Start** closes the game. Its messages go to `/userdata/system/logs/digdug-voxel.log`.
+
+### Building it
+
+On Ubuntu 22.04, or in its container, with Rust installed, run `sudo linux/build.sh packages` once and then
+`linux/build.sh`. It makes `target/linux/digdug-linux-x86_64.AppImage`.
+
+---
+
 ## iPhone
 
 The app needs iOS 15 or later. `digdug-iphone.ipa` on the Releases page is unsigned, so install it with a
@@ -250,10 +283,11 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | [`src/rom.rs`](src/rom.rs) | Runtime loader, `digdug.zip` auto-extractor, and ROT90 tile/sprite/PROM decoder |
 | [`src/menu.rs`](src/menu.rs) | In-game menu for keyboard, controller and touch |
 | [`src/pad.rs`](src/pad.rs) | Controller input |
+| [`src/linux.rs`](src/linux.rs), [`src/sdl.rs`](src/sdl.rs), [`linux/`](linux) | Linux graphics, full screen, files, sound and controllers, and the AppImage |
 | [`src/modes.rs`](src/modes.rs) | Widescreen, voxel, first-person and third-person views and their cameras |
 | [`src/figures.rs`](src/figures.rs) | Voxel characters and rocks |
 | [`src/gpu.rs`](src/gpu.rs) | Drawing the 3D views on the graphics card |
-| [`src/setup_screen.rs`](src/setup_screen.rs) | The Windows screen that asks for `digdug.zip` |
+| [`src/setup_screen.rs`](src/setup_screen.rs) | The Windows and Linux screen that asks for `digdug.zip` |
 | [`src/mobile.rs`](src/mobile.rs), [`src/ios.rs`](src/ios.rs), [`ios/`](ios) | iPhone app |
 | [`src/z80.rs`](src/z80.rs) | Z80 register file, ALU flag helpers, and `Z80Bus` trait |
 | [`src/bin/analyze.rs`](src/bin/analyze.rs) | Control-flow analyzer that generates annotated Z80 listings and the reverse-engineering report |

@@ -10,6 +10,8 @@ pub mod hd;
 pub mod hd3d;
 #[cfg(target_os = "ios")]
 pub mod ios;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod menu;
 pub mod mobile;
 pub mod modes;
@@ -20,6 +22,8 @@ pub mod png;
 pub mod rom;
 pub mod scene;
 pub mod scene_dump;
+#[cfg(target_os = "linux")]
+mod sdl;
 pub mod settings;
 pub mod setup_screen;
 pub mod symbols;

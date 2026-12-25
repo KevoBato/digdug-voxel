@@ -2,17 +2,17 @@
 //! own window. Pictures match the processor's renderer in `modes`: the same
 //! `Plan`, the same pixels, no smoothing.
 //!
-//! `Gpu::new` fails where this isn't possible (no suitable driver, or not
-//! Windows); the caller then keeps drawing on the processor. On iOS the same
-//! code draws through OpenGL ES 3.0, in a view the app provides.
+//! `Gpu::new` fails where this isn't possible (no suitable driver, or a
+//! Mac); the caller then keeps drawing on the processor. On iOS the same code
+//! draws through OpenGL ES 3.0, in a view the app provides.
 
-#[cfg(any(windows, target_os = "ios"))]
+#[cfg(any(windows, target_os = "ios", target_os = "linux"))]
 pub use card::Gpu;
 
-#[cfg(not(any(windows, target_os = "ios")))]
+#[cfg(not(any(windows, target_os = "ios", target_os = "linux")))]
 pub use stub::Gpu;
 
-#[cfg(not(any(windows, target_os = "ios")))]
+#[cfg(not(any(windows, target_os = "ios", target_os = "linux")))]
 mod stub {
     use crate::modes::{Heightfield, Plan};
 
@@ -20,7 +20,7 @@ mod stub {
 
     impl Gpu {
         pub fn new(_window: &minifb::Window) -> Result<Self, String> {
-            Err("only available on Windows".into())
+            Err("not available on this system".into())
         }
         pub fn name(&self) -> &str {
             match self.0 {}
@@ -47,9 +47,9 @@ mod stub {
 }
 
 /// The older OpenGL functions, which Windows has in its own library.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "linux"))]
 #[allow(non_snake_case)]
-mod es {
+mod older {
     use std::ffi::c_void;
 
     pub const GL_BLEND: u32 = 0x0BE2;
@@ -70,6 +70,7 @@ mod es {
     pub const GL_TRIANGLES: u32 = 0x0004;
     pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
 
+    #[cfg(target_os = "ios")]
     #[link(name = "OpenGLES", kind = "framework")]
     extern "C" {
         pub fn glBindTexture(target: u32, texture: u32);
@@ -91,9 +92,53 @@ mod es {
         pub fn glTexParameteri(target: u32, name: u32, value: i32);
         pub fn glViewport(x: i32, y: i32, w: i32, h: i32);
     }
+
+    /// Wraps functions the driver hands out by name, as with the newer ones.
+    #[cfg(target_os = "linux")]
+    macro_rules! by_name {
+        ($(fn $name:ident($($arg:ident: $kind:ty),*) $(-> $ret:ty)?;)*) => {
+            /// Checks that the driver has them all.
+            pub fn load() -> Result<(), String> {
+                $(if crate::linux::gl_function(concat!(stringify!($name), "\0")).is_none() {
+                    return Err(concat!("the driver lacks ", stringify!($name)).into());
+                })*
+                Ok(())
+            }
+            $(#[allow(clippy::too_many_arguments)]
+            pub unsafe fn $name($($arg: $kind),*) $(-> $ret)? {
+                static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                let at = *AT.get_or_init(|| {
+                    crate::linux::gl_function(concat!(stringify!($name), "\0")).expect("checked by `load`") as usize
+                });
+                std::mem::transmute::<usize, unsafe extern "C" fn($($kind),*) $(-> $ret)?>(at)($($arg),*)
+            })*
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    by_name! {
+        fn glBindTexture(target: u32, texture: u32);
+        fn glBlendFunc(from: u32, to: u32);
+        fn glClear(what: u32);
+        fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+        fn glDepthFunc(test: u32);
+        fn glDepthMask(on: u8);
+        fn glDisable(what: u32);
+        fn glDrawArrays(shape: u32, first: i32, count: i32);
+        fn glEnable(what: u32);
+        fn glGenTextures(n: i32, out: *mut u32);
+        fn glGetString(what: u32) -> *const u8;
+        fn glReadPixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: *mut c_void);
+        fn glTexImage2D(
+            target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32,
+            pixels: *const c_void
+        );
+        fn glTexParameteri(target: u32, name: u32, value: i32);
+        fn glViewport(x: i32, y: i32, w: i32, h: i32);
+    }
 }
 
-#[cfg(any(windows, target_os = "ios"))]
+#[cfg(any(windows, target_os = "ios", target_os = "linux"))]
 mod card {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr};
@@ -106,8 +151,8 @@ mod card {
     #[cfg(windows)]
     use windows_sys::Win32::Graphics::OpenGL::*;
 
-    #[cfg(target_os = "ios")]
-    use super::es::*;
+    #[cfg(any(target_os = "ios", target_os = "linux"))]
+    use super::older::*;
 
     use crate::figures::{Figure, Model};
     use crate::modes::{strip_on_black, Heightfield, Overlay, Plan};
@@ -141,6 +186,11 @@ mod card {
         // Apple's RTLD_DEFAULT: look in everything already loaded.
         let found = dlsym(-2isize as *mut c_void, name.as_ptr().cast());
         (!found.is_null()).then(|| std::mem::transmute(found))
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn find(name: &'static str) -> Option<unsafe extern "system" fn() -> isize> {
+        crate::linux::gl_function(name).map(|f| std::mem::transmute(f))
     }
 
     /// Declares the OpenGL functions newer than 1.1, which the driver hands
@@ -401,6 +451,9 @@ void main() {
     #[cfg(target_os = "ios")]
     struct Surface;
 
+    #[cfg(target_os = "linux")]
+    use crate::linux::Surface;
+
     pub struct Gpu {
         gl: Gl,
         #[cfg_attr(target_os = "ios", allow(dead_code))]
@@ -481,6 +534,15 @@ void main() {
                 // Dropping the surface on failure closes it.
                 Self::set_up(Surface { window: hwnd, dc, context })
             }
+        }
+
+        /// As on Windows.
+        #[cfg(target_os = "linux")]
+        pub fn new(window: &minifb::Window) -> Result<Self, String> {
+            let surface = Surface::new(window.get_window_handle() as std::ffi::c_ulong)?;
+            load()?;
+            // SAFETY: the surface's context is current on this thread.
+            unsafe { Self::set_up(surface) }
         }
 
         unsafe fn set_up(surface: Surface) -> Result<Self, String> {
@@ -684,6 +746,12 @@ void main() {
         pub fn present(&mut self) {
             // SAFETY: `dc` belongs to the open window.
             unsafe { SwapBuffers(self.surface.dc) };
+        }
+
+        /// Shows what was drawn.
+        #[cfg(target_os = "linux")]
+        pub fn present(&mut self) {
+            self.surface.swap();
         }
 
         unsafe fn draw_figure(&mut self, figure: &Figure, plan: &Plan, clip: [f32; 2]) {

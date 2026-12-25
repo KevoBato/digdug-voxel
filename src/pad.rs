@@ -3,7 +3,7 @@
 //! A small thread reads the controller, since asking Windows about one that
 //! isn't there can take milliseconds. Xbox-style controllers (and Steam
 //! Input's) come through XInput; others, such as PlayStation ones, through
-//! Windows' joystick interface.
+//! Windows' joystick interface. On Linux they all come through SDL.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -103,6 +103,23 @@ impl Pads {
             let (state, running) = (state.clone(), running.clone());
             std::thread::spawn(move || {
                 let mut reader = windows::Reader::default();
+                while running.load(Ordering::Relaxed) {
+                    let now = reader.read();
+                    if let Ok(mut s) = state.lock() {
+                        *s = now;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (state, running) = (state.clone(), running.clone());
+            std::thread::spawn(move || {
+                let mut reader = match crate::sdl::Reader::new() {
+                    Ok(reader) => reader,
+                    Err(e) => return eprintln!("digdug: no controllers: {e}"),
+                };
                 while running.load(Ordering::Relaxed) {
                     let now = reader.read();
                     if let Ok(mut s) = state.lock() {

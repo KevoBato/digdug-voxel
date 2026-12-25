@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Dig Dug Voxel
+Comment=The 1982 arcade game in 3D
+Exec=digdug
+Icon=digdug-voxel
+Categories=Game;ArcadeGame;
+Terminal=false
