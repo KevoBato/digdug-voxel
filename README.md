@@ -25,6 +25,17 @@ The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/dec
 | **`R`** | Warm Reset Arcade Cabinet |
 | **`Esc`** | Quit |
 
+### Display options
+
+| Option | Effect |
+| :--- | :--- |
+| `--fullscreen` | Borderless full screen on the primary monitor, with the dirt art continued to the sides |
+| `--window-size 1280x720` | The same widescreen view in a resizable window |
+| `--integer-scale` | Whole-number scaling only (black bars above and below on 1080p) |
+
+The widescreen view has no inspector panel. `--dump-scene FRAMES` prints the decoded scene as JSON
+without opening a window; see [`src/scene_dump.rs`](src/scene_dump.rs) for its options.
+
 ---
 
 ## ROM Setup (Required at Runtime)

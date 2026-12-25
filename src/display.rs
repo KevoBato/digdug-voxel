@@ -1,0 +1,239 @@
+//! Widescreen presentation of the original 2D picture at any window size.
+//!
+//! The 224x288 picture keeps square pixels and stays centered. During play, the dirt and
+//! sky art continues, dimmed, to the left and right so a 16:9 screen has no empty bars.
+//! This is scenery only: the playable field is unchanged.
+use crate::hardware::DigDugMachine;
+use crate::video::{ARCADE_HEIGHT, ARCADE_WIDTH, TILEADDR};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayOptions {
+    pub fullscreen: bool,
+    pub window_size: Option<(usize, usize)>,
+    pub integer_scale: bool,
+}
+
+impl DisplayOptions {
+    /// Reads `--fullscreen`, `--window-size WxH` and `--integer-scale`, ignoring other flags.
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            match flag.as_str() {
+                "--fullscreen" => options.fullscreen = true,
+                "--integer-scale" => options.integer_scale = true,
+                "--window-size" => {
+                    let size = args.next().and_then(|v| v.split_once('x')).and_then(|(w, h)| {
+                        let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+                        ((ARCADE_WIDTH..=7680).contains(&w) && (ARCADE_HEIGHT..=4320).contains(&h)).then_some((w, h))
+                    });
+                    options.window_size =
+                        Some(size.ok_or("--window-size needs WIDTHxHEIGHT, from 224x288 to 7680x4320")?);
+                }
+                _ => {}
+            }
+        }
+        Ok(options)
+    }
+
+    pub fn widescreen(&self) -> bool {
+        self.fullscreen || self.window_size.is_some()
+    }
+}
+
+/// Where one output pixel samples: two source pixels and the blend toward the second
+/// (0..=256). `None` is outside the picture.
+type Sample = Option<(usize, usize, u32)>;
+
+fn axis(output: usize, source: usize, scale: f64) -> Vec<Sample> {
+    (0..output)
+        .map(|i| {
+            let position = (i as f64 + 0.5 - output as f64 / 2.0) / scale + source as f64 / 2.0;
+            if position < 0.0 || position >= source as f64 {
+                return None;
+            }
+            // Blend only the output pixels that straddle two source pixels. Whole-number
+            // scales never straddle, so they stay exact.
+            let texel = position - 0.5;
+            let blend = ((texel - texel.floor() - 0.5) * scale + 0.5).clamp(0.0, 1.0);
+            let clamp = |v: f64| v.clamp(0.0, source as f64 - 1.0) as usize;
+            Some((clamp(texel.floor()), clamp(texel.floor() + 1.0), (blend * 256.0).round() as u32))
+        })
+        .collect()
+}
+
+fn blend(a: u32, b: u32, weight: u32) -> u32 {
+    if weight == 0 || a == b {
+        return a;
+    }
+    let mix = |shift: u32| {
+        let channel = |c: u32| (c >> shift) & 0xFF;
+        ((channel(a) * (256 - weight) + channel(b) * weight) >> 8) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+fn scale_for(width: usize, height: usize, integer: bool) -> f64 {
+    let fit = (width as f64 / ARCADE_WIDTH as f64).min(height as f64 / ARCADE_HEIGHT as f64);
+    if integer { fit.floor().max(1.0) } else { fit }
+}
+
+pub struct WidePresenter {
+    integer_scale: bool,
+    size: (usize, usize),
+    source_width: usize,
+    columns: Vec<Sample>,
+    rows: Vec<Sample>,
+    wide: Vec<u32>,
+    stretched: Vec<u32>,
+    output: Vec<u32>,
+}
+
+impl WidePresenter {
+    pub fn new(integer_scale: bool) -> Self {
+        Self {
+            integer_scale,
+            size: (0, 0),
+            source_width: 0,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            wide: Vec::new(),
+            stretched: Vec::new(),
+            output: Vec::new(),
+        }
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        if self.size == (width, height) {
+            return;
+        }
+        self.size = (width, height);
+        let scale = scale_for(width, height, self.integer_scale);
+        // Even, so the 224-pixel picture is centered on whole pixels.
+        let needed = (width as f64 / scale - 1e-6).ceil() as usize;
+        self.source_width = needed.max(ARCADE_WIDTH).next_multiple_of(2);
+        self.columns = axis(width, self.source_width, scale);
+        self.rows = axis(height, ARCADE_HEIGHT, scale);
+        self.wide = vec![0; self.source_width * ARCADE_HEIGHT];
+        self.stretched = vec![0; width * ARCADE_HEIGHT];
+        self.output = vec![0; width * height];
+    }
+
+    /// Returns a `width * height` picture ready to show without further scaling.
+    pub fn present(
+        &mut self,
+        machine: &DigDugMachine,
+        arcade: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
+        width: usize,
+        height: usize,
+    ) -> &[u32] {
+        self.resize(width, height);
+        self.compose(machine, arcade);
+        for (source, line) in self.wide.chunks_exact(self.source_width).zip(self.stretched.chunks_exact_mut(width)) {
+            for (pixel, sample) in line.iter_mut().zip(&self.columns) {
+                *pixel = sample.map_or(0, |(a, b, weight)| blend(source[a], source[b], weight));
+            }
+        }
+        for (line, sample) in self.output.chunks_exact_mut(width).zip(&self.rows) {
+            let row = |r: usize| &self.stretched[r * width..(r + 1) * width];
+            match *sample {
+                None => line.fill(0),
+                Some((a, _, 0)) => line.copy_from_slice(row(a)),
+                Some((a, b, weight)) => {
+                    for ((pixel, &above), &below) in line.iter_mut().zip(row(a)).zip(row(b)) {
+                        *pixel = blend(above, below, weight);
+                    }
+                }
+            }
+        }
+        &self.output
+    }
+
+    fn compose(&mut self, machine: &DigDugMachine, arcade: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT]) {
+        let margin = (self.source_width - ARCADE_WIDTH) / 2;
+        let latch = machine.bus.video_latch;
+        // Background 0 is the dirt field; the others are title and test pictures.
+        let scenery = machine.bus.game_started && latch & 0x0B == 0;
+        let roms = &machine.bus.roms;
+        for (y, line) in self.wide.chunks_exact_mut(self.source_width).enumerate() {
+            line.fill(0);
+            let (row, py) = (y / 8, y % 8);
+            // The sky reaches the top edge; the status rows at the bottom stay black.
+            if scenery && row < 34 {
+                for (x, pixel) in line.iter_mut().enumerate() {
+                    if (margin..margin + ARCADE_WIDTH).contains(&x) {
+                        continue;
+                    }
+                    let field_x = (x as isize - margin as isize).rem_euclid(ARCADE_WIDTH as isize) as usize;
+                    let tile = usize::from(roms.gfx4_playfield[usize::from(TILEADDR[row][field_x / 8])]);
+                    let pen = usize::from(roms.bgtiles_decoded[tile][py][field_x % 8] & 3);
+                    let color = roms.tile_clut_rgb[(usize::from(latch & 0x30) + (tile >> 4)) & 0x3F][pen];
+                    *pixel = blend(0, color, 128);
+                }
+            }
+            line[margin..margin + ARCADE_WIDTH].copy_from_slice(&arcade[y * ARCADE_WIDTH..(y + 1) * ARCADE_WIDTH]);
+        }
+    }
+}
+
+/// Primary monitor size in physical pixels. Call before creating any window: it also
+/// stops Windows from rescaling this process on displays set above 100%.
+#[cfg(windows)]
+pub fn monitor_size() -> (usize, usize) {
+    use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        (GetSystemMetrics(SM_CXSCREEN).max(224) as usize, GetSystemMetrics(SM_CYSCREEN).max(288) as usize)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn monitor_size() -> (usize, usize) {
+    (1920, 1080)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<DisplayOptions, String> {
+        DisplayOptions::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn options_validate_window_sizes() {
+        assert!(!parse(&["--headless-test"]).unwrap().widescreen());
+        assert!(parse(&["--fullscreen"]).unwrap().widescreen());
+        assert_eq!(parse(&["--window-size", "1280x720"]).unwrap().window_size, Some((1280, 720)));
+        for bad in ["", "1280", "0x0", "99999x720", "-5x300"] {
+            assert!(parse(&["--window-size", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["--window-size"]).is_err());
+    }
+
+    #[test]
+    fn whole_number_scales_are_exact_and_centered() {
+        // 1440p is exactly five times the arcade height.
+        assert_eq!(scale_for(2560, 1440, false), 5.0);
+        let rows = axis(1440, 288, 5.0);
+        for (i, sample) in rows.iter().enumerate() {
+            let (a, b, weight) = sample.unwrap();
+            assert_eq!(if weight == 256 { b } else { assert_eq!(weight, 0); a }, i / 5);
+        }
+        // Integer scaling at 1080p is 3x with equal bars above and below.
+        assert_eq!(scale_for(1920, 1080, true), 3.0);
+        let rows = axis(1080, 288, 3.0);
+        assert_eq!(rows.iter().take_while(|r| r.is_none()).count(), 108);
+        assert_eq!(rows.iter().rev().take_while(|r| r.is_none()).count(), 108);
+    }
+
+    #[test]
+    fn smooth_scaling_fills_1080p_without_leaving_the_picture() {
+        assert_eq!(scale_for(1920, 1080, false), 3.75);
+        for (output, source) in [(1080, 288), (1920, 512)] {
+            let samples = axis(output, source, 3.75);
+            assert!(samples.iter().all(|s| matches!(s, Some((a, b, w)) if *a < source && *b < source && *w <= 256)));
+        }
+    }
+}

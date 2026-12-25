@@ -2,6 +2,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use digdug_re::audio::NamcoWsgAudio;
+use digdug_re::display::{monitor_size, DisplayOptions, WidePresenter};
 use digdug_re::hardware::{
     DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
     INPUT_START2, INPUT_UP,
@@ -36,8 +37,36 @@ fn show_rom_error_and_exit(err: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Shows the current frame in the widescreen view, or in the original cabinet window.
+fn present(
+    window: &mut Window,
+    machine: &DigDugMachine,
+    arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
+    window_fb: &mut [u32],
+    wide: Option<&mut WidePresenter>,
+    show_telemetry: bool,
+) {
+    let shown = if let Some(wide) = wide {
+        // Follows resizing. A minimized window reports no size.
+        let (w, h) = window.get_size();
+        let (w, h) = (w.max(ARCADE_WIDTH), h.max(ARCADE_HEIGHT));
+        window.update_with_buffer(wide.present(machine, arcade_fb, w, h), w, h)
+    } else {
+        let fb_w = render_workbench_window(machine, arcade_fb, window_fb, show_telemetry);
+        window.update_with_buffer(&window_fb[..fb_w * WINDOW_HEIGHT], fb_w, WINDOW_HEIGHT)
+    };
+    shown.expect("Failed to update window framebuffer");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = digdug_re::scene_dump::run_from_args(&args[1..]) {
+        std::process::exit(code);
+    }
+    let display = DisplayOptions::parse(&args[1..]).unwrap_or_else(|message| {
+        eprintln!("digdug: {message}");
+        std::process::exit(64);
+    });
     let rom_dir = Path::new("roms/extracted");
 
     let t0 = Instant::now();
@@ -185,11 +214,19 @@ fn main() {
         return;
     }
 
+    // Widescreen modes draw at the window's own size instead of the 720x912 cabinet view.
+    let (window_w, window_h) = if display.fullscreen {
+        monitor_size()
+    } else {
+        display.window_size.unwrap_or((ARCADE_WINDOW_WIDTH, WINDOW_HEIGHT))
+    };
+    let mut wide = display.widescreen().then(|| WidePresenter::new(display.integer_scale));
+
     println!(
         "[1/3] ({:?}) Opening Arcade Window ({}x{})...",
         t0.elapsed(),
-        ARCADE_WINDOW_WIDTH,
-        WINDOW_HEIGHT
+        window_w,
+        window_h
     );
 
     #[cfg(windows)]
@@ -220,17 +257,21 @@ fn main() {
             (screen_w / 2, screen_h / 2)
         };
         (
-            (cx - (ARCADE_WINDOW_WIDTH as i32) / 2).max(20),
-            (cy - (WINDOW_HEIGHT as i32) / 2).max(20),
+            (cx - (window_w as i32) / 2).max(20),
+            (cy - (window_h as i32) / 2).max(20),
         )
     };
 
     let mut window = Window::new(
         "Dig Dug  —  [5/C] Coin   [1/Enter] 1P   [2] 2P   [Arrows/WASD] Move   [Space/Z] Pump   [R] Reset   [Tab] Info",
-        ARCADE_WINDOW_WIDTH,
-        WINDOW_HEIGHT,
+        window_w,
+        window_h,
         WindowOptions {
-            resize: true,
+            resize: !display.fullscreen,
+            borderless: display.fullscreen,
+            title: !display.fullscreen,
+            // On Windows this makes a plain popup window with no frame at all.
+            none: display.fullscreen,
             topmost: false,
             scale_mode: minifb::ScaleMode::AspectRatioStretch,
             ..WindowOptions::default()
@@ -239,6 +280,9 @@ fn main() {
     .expect("Failed to open arcade window");
 
     window.set_target_fps(60);
+    if display.fullscreen {
+        window.set_cursor_visibility(false);
+    }
 
     // Immediately render and present the first frame so the window appears on screen right away!
     render_arcade_frame(
@@ -247,10 +291,7 @@ fn main() {
         &machine.bus.roms,
         &mut arcade_fb,
     );
-    let fb_w = render_workbench_window(&machine, &arcade_fb, &mut window_fb, show_telemetry);
-    window
-        .update_with_buffer(&window_fb[..fb_w * WINDOW_HEIGHT], fb_w, WINDOW_HEIGHT)
-        .expect("Failed to update initial window framebuffer");
+    present(&mut window, &machine, &arcade_fb, &mut window_fb, wide.as_mut(), show_telemetry);
 
     #[cfg(windows)]
     unsafe {
@@ -259,7 +300,11 @@ fn main() {
         };
         let hwnd = window.get_window_handle() as windows_sys::Win32::Foundation::HWND;
         if !hwnd.is_null() {
-            window.set_position(target_x as isize, target_y as isize);
+            if display.fullscreen {
+                window.set_position(0, 0);
+            } else {
+                window.set_position(target_x as isize, target_y as isize);
+            }
             ShowWindow(hwnd, SW_SHOWNORMAL);
             SetForegroundWindow(hwnd);
         }
@@ -277,7 +322,7 @@ fn main() {
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         // Toggle Live Rust Telemetry drawer on [Tab]
-        if window.is_key_pressed(Key::Tab, KeyRepeat::No) {
+        if wide.is_none() && window.is_key_pressed(Key::Tab, KeyRepeat::No) {
             show_telemetry = !show_telemetry;
             #[cfg(windows)]
             unsafe {
@@ -369,15 +414,15 @@ fn main() {
             &machine.bus.roms,
             &mut arcade_fb,
         );
-        let fb_w = render_workbench_window(&machine, &arcade_fb, &mut window_fb, show_telemetry);
-
-        window
-            .update_with_buffer(&window_fb[..fb_w * WINDOW_HEIGHT], fb_w, WINDOW_HEIGHT)
-            .expect("Failed to update window framebuffer");
+        present(&mut window, &machine, &arcade_fb, &mut window_fb, wide.as_mut(), show_telemetry);
 
         loop_frames += 1;
         if test_window_frames && loop_frames >= 10 {
-            println!("({:?}) 10 window frames rendered and presented successfully!", t0.elapsed());
+            println!(
+                "({:?}) 10 window frames rendered and presented successfully! Window: {:?}",
+                t0.elapsed(),
+                window.get_size()
+            );
             break;
         }
     }
