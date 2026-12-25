@@ -3,12 +3,15 @@ use std::time::Instant;
 
 use digdug_re::audio::NamcoWsgAudio;
 use digdug_re::display::{monitor_size, DisplayOptions, WidePresenter};
+use digdug_re::frame_clock::{FpsMeter, FrameCap, FrameClock};
 use digdug_re::hardware::{
     DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1,
     INPUT_START2, INPUT_UP,
 };
 use digdug_re::hd3d::Hd3d;
-use digdug_re::modes::{ModeRenderer, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W};
+use digdug_re::modes::{
+    draw_counter, ModeRenderer, Motion, RelativeControls, ViewMode, VoxelCamera, VIEW3D_H, VIEW3D_W,
+};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
 use digdug_re::texture_pack::TexturePack;
@@ -18,10 +21,13 @@ use digdug_re::video::{
 };
 use minifb::{Key, KeyRepeat, Window, WindowOptions};
 
+/// Colour of the frame-rate counter.
+const COUNTER_RGB: u32 = 0x60FF60;
+
 // `--3d-4k` lets the voxel and first-person views draw up to 3840x2160
 // (they stop at 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map";
+    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [F10] FPS";
 
 fn window_title(renderer: &ModeRenderer) -> String {
     let extra = match renderer.mode {
@@ -143,7 +149,25 @@ fn open_hd3d(display: &DisplayOptions) -> Option<Hd3d> {
     }
 }
 
-/// Draws the frame in the current view mode.
+/// Updates the 3D scene from the machine after a game tick.
+fn refresh_scene(scene: &mut Scene, machine: &DigDugMachine, hd3d: Option<&mut Hd3d>) {
+    scene.update(
+        &machine.bus.shared_ram,
+        machine.bus.video_latch,
+        &machine.bus.roms,
+    );
+    if let Some(hd) = hd3d {
+        hd.apply(
+            scene,
+            &machine.bus.shared_ram,
+            machine.bus.video_latch,
+            &machine.bus.roms,
+        );
+    }
+}
+
+/// Draws the frame in the current view mode. The 3D views place the camera
+/// and characters `alpha` of the way from the previous tick (`prev`).
 #[allow(clippy::too_many_arguments)]
 fn show_frame(
     window: &mut Window,
@@ -152,36 +176,47 @@ fn show_frame(
     window_fb: &mut [u32],
     wide: &mut WidePresenter,
     renderer: &mut ModeRenderer,
-    scene: &mut Scene,
+    scene: &Scene,
     mode_fb: &mut Vec<u32>,
-    hd3d: Option<&mut Hd3d>,
+    prev: Option<&Motion>,
+    alpha: f32,
+    frame_dt: f32,
+    counter: Option<&str>,
     show_telemetry: bool,
 ) {
     match renderer.mode {
-        ViewMode::Classic => present(window, machine, arcade_fb, window_fb, None, show_telemetry),
-        ViewMode::Widescreen => present(window, machine, arcade_fb, window_fb, Some(wide), false),
+        ViewMode::Classic => present(
+            window,
+            machine,
+            arcade_fb,
+            window_fb,
+            None,
+            show_telemetry,
+            counter,
+        ),
+        ViewMode::Widescreen => present(
+            window,
+            machine,
+            arcade_fb,
+            window_fb,
+            Some(wide),
+            false,
+            counter,
+        ),
         ViewMode::Voxel | ViewMode::FirstPerson | ViewMode::ThirdPerson => {
-            scene.update(
-                &machine.bus.shared_ram,
-                machine.bus.video_latch,
-                &machine.bus.roms,
-            );
-            if let Some(hd) = hd3d {
-                hd.apply(
-                    scene,
-                    &machine.bus.shared_ram,
-                    machine.bus.video_latch,
-                    &machine.bus.roms,
-                );
+            // Draw at the window's own size so 3D stays sharp.
+            let (win_w, win_h) = window.get_size();
+            renderer.set_output_size(win_w, win_h);
+            let (fw, fh) = renderer.frame_size();
+            if mode_fb.len() < fw * fh {
+                mode_fb.resize(fw * fh, 0);
             }
-            // Draw at the window's own size, following resizes.
-            let (w, h) = window.get_size();
-            renderer.set_output_size(w, h);
-            let (w, h) = renderer.frame_size();
-            if mode_fb.len() < w * h {
-                mode_fb.resize(w * h, 0);
+            let (w, h) =
+                renderer.render_between(scene, prev, alpha, frame_dt, &arcade_fb[..], mode_fb);
+            if let Some(text) = counter {
+                let y = h.saturating_sub(h / 6);
+                draw_counter(mode_fb, w, h, text, 8, y, (h / 270).max(2), COUNTER_RGB);
             }
-            let (w, h) = renderer.render(scene, &arcade_fb[..], mode_fb);
             window
                 .update_with_buffer(&mode_fb[..w * h], w, h)
                 .expect("Failed to update window framebuffer");
@@ -220,14 +255,26 @@ fn present(
     window_fb: &mut [u32],
     wide: Option<&mut WidePresenter>,
     show_telemetry: bool,
+    counter: Option<&str>,
 ) {
     let shown = if let Some(wide) = wide {
         // Follows resizing. A minimized window reports no size.
         let (w, h) = window.get_size();
         let (w, h) = (w.max(ARCADE_WIDTH), h.max(ARCADE_HEIGHT));
-        window.update_with_buffer(wide.present(machine, arcade_fb, w, h), w, h)
+        let frame = wide.present(machine, arcade_fb, w, h);
+        match counter {
+            Some(text) => {
+                let mut copy = frame.to_vec();
+                draw_counter(&mut copy, w, h, text, 8, 8, (h / 270).max(2), COUNTER_RGB);
+                window.update_with_buffer(&copy, w, h)
+            }
+            None => window.update_with_buffer(frame, w, h),
+        }
     } else {
         let fb_w = render_workbench_window(machine, arcade_fb, window_fb, show_telemetry);
+        if let Some(text) = counter {
+            draw_counter(window_fb, fb_w, WINDOW_HEIGHT, text, 8, 40, 3, COUNTER_RGB);
+        }
         window.update_with_buffer(&window_fb[..fb_w * WINDOW_HEIGHT], fb_w, WINDOW_HEIGHT)
     };
     shown.expect("Failed to update window framebuffer");
@@ -279,6 +326,11 @@ fn main() {
             }
         }
     }
+
+    let frame_cap = FrameCap::parse(&args[1..]).unwrap_or_else(|message| {
+        eprintln!("digdug: {message}");
+        std::process::exit(64);
+    });
 
     // Optional automated headless verification mode (`cargo run --release --bin digdug -- --headless-test`)
     if args.iter().any(|a| a == "--headless-test") {
@@ -493,7 +545,9 @@ fn main() {
     )
     .expect("Failed to open arcade window");
 
-    window.set_target_fps(60);
+    // The game keeps its own 60 Hz tick (FrameClock); minifb's own rate
+    // limit is off so frames are drawn as fast as wanted (`--fps`).
+    window.set_target_fps(0);
     if display.fullscreen {
         window.set_cursor_visibility(false);
     }
@@ -505,6 +559,9 @@ fn main() {
         &machine.bus.roms,
         &mut arcade_fb,
     );
+    if renderer.mode.is_3d() {
+        refresh_scene(&mut scene, &machine, hd3d.as_mut());
+    }
     show_frame(
         &mut window,
         &machine,
@@ -512,9 +569,12 @@ fn main() {
         &mut window_fb,
         &mut wide,
         &mut renderer,
-        &mut scene,
+        &scene,
         &mut mode_fb,
-        hd3d.as_mut(),
+        None,
+        1.0,
+        1.0 / 60.0,
+        None,
         show_telemetry,
     );
 
@@ -542,6 +602,12 @@ fn main() {
     let mut audio = NamcoWsgAudio::new();
     let test_window_frames = args.iter().any(|a| a == "--test-window");
     let mut loop_frames = 0u32;
+    let mut clock = FrameClock::new(frame_cap, Instant::now());
+    let mut meter = FpsMeter::new(Instant::now());
+    let mut show_fps = args.iter().any(|a| a == "--show-fps");
+    let mut counter_text = String::new();
+    let mut prev_motion: Option<Motion> = None;
+    let mut last_frame = Instant::now();
 
     println!(
         "[3/3] ({:?}) Dig Dug Running! (Controls: [5/C] Coin, [1/Enter] Start 1P, [2] Start 2P, [Arrows/WASD] Move, [Space/Z] Pump, [Tab] Telemetry, [R] Reset)",
@@ -549,6 +615,18 @@ fn main() {
     );
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
+        let frame_start = Instant::now();
+        let frame_dt = frame_start
+            .saturating_duration_since(last_frame)
+            .as_secs_f32();
+        last_frame = frame_start;
+        if window.is_key_pressed(Key::F10, KeyRepeat::No) {
+            show_fps = !show_fps;
+            if !show_fps {
+                window.set_title(&window_title(&renderer));
+            }
+        }
+
         // View modes
         let before = (
             renderer.mode,
@@ -578,11 +656,13 @@ fn main() {
         if let Some((_, notches)) = window.get_scroll_wheel() {
             zoom *= 1.15f32.powf(-(notches / 12.0).clamp(-4.0, 4.0));
         }
+        // About 4.4 times per second held, whatever the frame rate.
+        let glide = 4.4f32.powf(frame_dt.min(0.1));
         if held([Key::Minus, Key::NumPadMinus, Key::PageDown]) {
-            zoom *= 1.025;
+            zoom *= glide;
         }
         if held([Key::Equal, Key::NumPadPlus, Key::PageUp]) {
-            zoom /= 1.025;
+            zoom /= glide;
         }
         if zoom != 1.0 {
             renderer.zoom_by(zoom);
@@ -594,11 +674,13 @@ fn main() {
             renderer.relative_controls = !renderer.relative_controls;
         }
         if renderer.mode == ViewMode::Voxel {
+            // About 1.8 radians a second, whatever the frame rate.
+            let turn = 1.8 * frame_dt.min(0.1);
             if window.is_key_down(Key::Q) {
-                renderer.orbit_yaw -= 0.03;
+                renderer.orbit_yaw -= turn;
             }
             if window.is_key_down(Key::E) {
-                renderer.orbit_yaw += 0.03;
+                renderer.orbit_yaw += turn;
             }
         }
         if before
@@ -611,6 +693,13 @@ fn main() {
             window.set_title(&window_title(&renderer));
             if renderer.mode != ViewMode::Classic {
                 show_telemetry = false;
+            }
+            // Entering a 3D view: start from the current tick, no easing.
+            if renderer.mode != before.0
+                && renderer.mode.is_3d()
+            {
+                refresh_scene(&mut scene, &machine, hd3d.as_mut());
+                prev_motion = None;
             }
         }
 
@@ -704,25 +793,43 @@ fn main() {
         if window.is_key_down(Key::Key5) || window.is_key_down(Key::C) {
             buttons |= INPUT_COIN;
         }
-        machine.bus.buttons = buttons;
+        // Run the game ticks that are due (60 per second, however fast frames
+        // are drawn). Audio is fed once per tick, so it stays in step.
+        let ticks = clock.ticks_due(Instant::now());
+        let in_3d = renderer.mode.is_3d();
+        for _ in 0..ticks {
+            machine.bus.buttons = buttons;
+            machine.run_frame();
+            audio.push_frame(
+                &machine.bus.sound_regs_tick0,
+                &machine.bus.sound_regs,
+                &machine.bus.roms.sound_wavetable,
+            );
+            if in_3d {
+                prev_motion = Some(Motion::of(&scene));
+                refresh_scene(&mut scene, &machine, hd3d.as_mut());
+            }
+        }
+        if ticks > 0 {
+            render_arcade_frame(
+                &machine.bus.shared_ram,
+                machine.bus.video_latch,
+                &machine.bus.roms,
+                &mut arcade_fb,
+            );
+        }
 
-        // Step one 60Hz frame of the native Rust engine
-        machine.run_frame();
-
-        // Stream both 120Hz sub-frame ticks of 3-channel Namco WSG audio
-        audio.push_frame(
-            &machine.bus.sound_regs_tick0,
-            &machine.bus.sound_regs,
-            &machine.bus.roms.sound_wavetable,
-        );
-
-        // Render 224x288 arcade CRT + optional [Tab] Telemetry Drawer
-        render_arcade_frame(
-            &machine.bus.shared_ram,
-            machine.bus.video_latch,
-            &machine.bus.roms,
-            &mut arcade_fb,
-        );
+        if meter.frame(ticks, Instant::now()) {
+            counter_text = format!("{:.0} FPS", meter.fps);
+            if show_fps {
+                window.set_title(&format!(
+                    "{}  -  {:.0} fps, game {:.0} ticks/s",
+                    window_title(&renderer),
+                    meter.fps,
+                    meter.tps
+                ));
+            }
+        }
         show_frame(
             &mut window,
             &machine,
@@ -730,11 +837,15 @@ fn main() {
             &mut window_fb,
             &mut wide,
             &mut renderer,
-            &mut scene,
+            &scene,
             &mut mode_fb,
-            hd3d.as_mut(),
+            prev_motion.as_ref(),
+            clock.alpha(),
+            frame_dt,
+            show_fps.then_some(counter_text.as_str()),
             show_telemetry,
         );
+        clock.wait_for_next_frame();
 
         loop_frames += 1;
         if test_window_frames && loop_frames >= 10 {

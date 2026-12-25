@@ -8,8 +8,8 @@
 
 use crate::hardware::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
 use crate::scene::{
-    Cell, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H, HOSE_SLOTS,
-    PLAYER_SPRITE, ROCK_SLOTS, SKY_BOTTOM, W,
+    Cell, PlayerView, Scene, SpriteImage, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,
+    HOSE_SLOTS, PLAYER_SPRITE, ROCK_SLOTS, SKY_BOTTOM, W,
 };
 
 pub const WIDE_W: usize = 512;
@@ -48,6 +48,11 @@ impl ViewMode {
             "tp" | "third-person" | "thirdperson" | "chase" => Some(Self::ThirdPerson),
             _ => None,
         }
+    }
+
+    /// Views drawn from the `Scene`, which must be refreshed for them.
+    pub fn is_3d(self) -> bool {
+        matches!(self, Self::Voxel | Self::FirstPerson | Self::ThirdPerson)
     }
 
     /// Views that turn with Dig Dug, where turn-style controls make sense.
@@ -106,8 +111,9 @@ impl Zoom {
         self.now = self.target;
     }
 
-    fn step(&mut self) -> f32 {
-        self.now += (self.target - self.now) * 0.18;
+    /// Eases toward the chosen level over a frame of `dt` seconds.
+    fn step(&mut self, dt: f32) -> f32 {
+        self.now += (self.target - self.now) * rate_for_frame(0.18, dt);
         self.now
     }
 }
@@ -319,6 +325,20 @@ impl Heightfield {
             Surface::Tunnel => Some(scale_rgb(mix_rgb(c, 0x201810, 0.5), 0.45)),
             Surface::Other => None,
         }
+    }
+
+    /// A quick hash of the terrain's heights and colours (and which pack
+    /// background is in use), to tell when a cached picture of it is stale.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for (hgt, col) in self.height.iter().zip(&self.color) {
+            hash = (hash ^ (u64::from(hgt.to_bits()) << 32 | u64::from(*col)))
+                .wrapping_mul(0x0100_0000_01b3);
+        }
+        if let Some((bg, k)) = &self.hd_bg {
+            hash ^= (std::sync::Arc::as_ptr(bg) as u64).rotate_left(17) ^ *k as u64;
+        }
+        hash
     }
 
     /// Terrain height under a world point (no sprites).
@@ -686,6 +706,7 @@ pub fn draw_billboards(
     h: usize,
     style: &BillboardStyle,
     skip: &dyn Fn(&SpriteImage) -> bool,
+    offsets: &[(f32, f32)],
     fog: u32,
 ) {
     let (f, r) = cam.basis();
@@ -711,6 +732,9 @@ pub fn draw_billboards(
             (spr, hd)
         };
         let (cx, cy) = spr.center();
+        // Between game ticks, ease from where the sprite was last tick.
+        let (ox, oy) = offsets.get(index).copied().unwrap_or((0.0, 0.0));
+        let (cx, cy) = (cx + ox, cy + oy);
         if cy < FIELD_TOP as f32 || cy >= (FIELD_TOP + FIELD_ROWS) as f32 {
             continue;
         }
@@ -1038,6 +1062,120 @@ fn draw_pump_hud(out: &mut [u32], w: usize, h: usize, firing: bool, frame: u32) 
     );
 }
 
+// ------------------------------------------------------------ fps counter
+
+/// 3x5 pixel glyphs for the frame-rate counter.
+fn glyph(c: char) -> [u8; 5] {
+    match c {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 3, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 2, 2],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        'F' => [7, 4, 6, 4, 4],
+        'P' => [7, 5, 7, 4, 4],
+        'S' => [7, 4, 7, 1, 7],
+        'T' => [7, 2, 2, 2, 2],
+        '.' => [0, 0, 0, 0, 2],
+        '/' => [1, 1, 2, 4, 4],
+        _ => [0; 5],
+    }
+}
+
+/// Draws short text such as "240 FPS" with a dark box behind it.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_counter(
+    out: &mut [u32],
+    w: usize,
+    h: usize,
+    text: &str,
+    x0: usize,
+    y0: usize,
+    scale: usize,
+    color: u32,
+) {
+    let scale = scale.max(1);
+    let cols = text.chars().count() * 4 + 1;
+    for y in 0..7 * scale {
+        for x in 0..cols * scale {
+            let (ox, oy) = (x0 + x, y0 + y);
+            if ox < w && oy < h {
+                out[oy * w + ox] = scale_rgb(out[oy * w + ox], 0.25);
+            }
+        }
+    }
+    for (i, c) in text.chars().enumerate() {
+        let g = glyph(c);
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (4 >> col) == 0 {
+                    continue;
+                }
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let ox = x0 + (1 + i * 4 + col) * scale + dx;
+                        let oy = y0 + (1 + row) * scale + dy;
+                        if ox < w && oy < h {
+                            out[oy * w + ox] = color;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------- between ticks
+
+/// Where the player and sprites were on the previous game tick, so the 3D
+/// views can draw frames between ticks.
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    player: Option<(f32, f32)>,
+    sprites: Vec<(usize, f32, f32)>,
+}
+
+/// Further than this between two ticks is a jump (new round, a sprite slot
+/// reused), not movement, so it is not eased.
+const MAX_EASE: f32 = 8.0;
+
+impl Motion {
+    pub fn of(scene: &Scene) -> Self {
+        Self {
+            player: scene.player.map(|p| (p.cx, p.cy)),
+            sprites: scene
+                .sprites
+                .iter()
+                .map(|s| {
+                    let (x, y) = s.center();
+                    (s.slot, x, y)
+                })
+                .collect(),
+        }
+    }
+}
+
+fn lerp_point(from: (f32, f32), to: (f32, f32), alpha: f32) -> (f32, f32) {
+    if (to.0 - from.0).abs() + (to.1 - from.1).abs() > MAX_EASE {
+        return to;
+    }
+    (
+        from.0 + (to.0 - from.0) * alpha,
+        from.1 + (to.1 - from.1) * alpha,
+    )
+}
+
+/// A per-tick easing rate turned into the rate for a frame of `dt` seconds,
+/// so smoothing looks the same at any frame rate.
+fn rate_for_frame(rate_per_tick: f32, dt: f32) -> f32 {
+    1.0 - (1.0 - rate_per_tick).powf((dt * 60.0).max(0.0))
+}
+
 // ------------------------------------------------------------- view state
 
 /// Default largest 3D frame; bigger windows stretch it. `set_max_size`
@@ -1061,7 +1199,21 @@ pub struct ModeRenderer {
     smooth_yaw: f32,
     follow_zoom: Zoom,
     chase_zoom: Zoom,
-    frame: u32,
+    /// Counts game ticks' worth of time, for the pump's bobbing.
+    clock: f32,
+    /// Seconds since the last drawn frame (for frame-rate independent easing).
+    frame_dt: f32,
+    /// The player as drawn this frame, eased between ticks.
+    eased_player: Option<PlayerView>,
+    /// The overview's terrain only changes on game ticks and while orbiting,
+    /// so frames in between reuse it and redraw just the characters.
+    terrain_cache: Option<TerrainCache>,
+}
+
+struct TerrainCache {
+    key: (u64, u32, usize, usize),
+    colour: Vec<u32>,
+    depth: Vec<f32>,
 }
 
 impl ModeRenderer {
@@ -1081,7 +1233,10 @@ impl ModeRenderer {
             smooth_yaw: 0.0,
             follow_zoom: Zoom::new(),
             chase_zoom: Zoom::new(),
-            frame: 0,
+            clock: 0.0,
+            frame_dt: 1.0 / 60.0,
+            eased_player: None,
+            terrain_cache: None,
         }
     }
 
@@ -1138,8 +1293,9 @@ impl ModeRenderer {
 
     /// Smoothed player position; the flag is true when the camera jumped
     /// (first frame, new round, or a teleport) instead of easing.
-    fn track_player(&mut self, scene: &Scene, rate: f32) -> ((f32, f32), bool) {
-        let target = match (scene.player, self.smooth_pos) {
+    fn track_player(&mut self, rate: f32) -> ((f32, f32), bool) {
+        let rate = rate_for_frame(rate, self.frame_dt);
+        let target = match (self.eased_player, self.smooth_pos) {
             (Some(p), _) => (p.cx, p.cy - FIELD_TOP as f32),
             // Between lives there is no player: hold the camera where it was.
             (None, Some(pos)) => return (pos, false),
@@ -1177,7 +1333,7 @@ impl ModeRenderer {
         self.smooth_yaw = if jumped {
             target
         } else {
-            approach_angle(self.smooth_yaw, target, rate)
+            approach_angle(self.smooth_yaw, target, rate_for_frame(rate, self.frame_dt))
         };
         self.smooth_yaw
     }
@@ -1186,7 +1342,54 @@ impl ModeRenderer {
     /// pixels. Returns the frame's width and height. `arcade` is the
     /// composited classic frame (used as-is, for the map and the HUD).
     pub fn render(&mut self, scene: &Scene, arcade: &[u32], out: &mut [u32]) -> (usize, usize) {
-        self.frame = self.frame.wrapping_add(1);
+        self.render_between(scene, None, 1.0, 1.0 / 60.0, arcade, out)
+    }
+
+    /// Like `render`, for a frame drawn `alpha` (0 to 1) of the way from the
+    /// previous tick (`prev`) to the scene's tick, `frame_dt` seconds after
+    /// the last drawn frame. The 3D views ease the player, camera and
+    /// characters between the two ticks; the 2D views show the tick as is.
+    pub fn render_between(
+        &mut self,
+        scene: &Scene,
+        prev: Option<&Motion>,
+        alpha: f32,
+        frame_dt: f32,
+        arcade: &[u32],
+        out: &mut [u32],
+    ) -> (usize, usize) {
+        self.frame_dt = frame_dt.clamp(0.0, 0.25);
+        self.clock = (self.clock + self.frame_dt * 60.0) % 6000.0;
+        let alpha = alpha.clamp(0.0, 1.0);
+        // Sprite offsets from this tick's position back toward last tick's.
+        let offsets: Vec<(f32, f32)> = match prev {
+            Some(m) => scene
+                .sprites
+                .iter()
+                .map(|s| {
+                    let now = s.center();
+                    m.sprites
+                        .iter()
+                        .find(|(slot, _, _)| *slot == s.slot)
+                        .map(|&(_, x, y)| {
+                            let at = lerp_point((x, y), now, alpha);
+                            (at.0 - now.0, at.1 - now.1)
+                        })
+                        .unwrap_or((0.0, 0.0))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        // The player for the camera, eased between ticks.
+        let eased_player = scene.player.map(|mut p| {
+            if let Some(from) = prev.and_then(|m| m.player) {
+                let (x, y) = lerp_point(from, (p.cx, p.cy), alpha);
+                p.cx = x;
+                p.cy = y;
+            }
+            p
+        });
+        self.eased_player = eased_player;
         let (w, h) = self.frame_size();
         if self.depth.len() < w * h {
             self.depth.resize(w * h, f32::INFINITY);
@@ -1202,13 +1405,15 @@ impl ModeRenderer {
             }
             ViewMode::Widescreen => render_widescreen(scene, arcade, out),
             ViewMode::Voxel | ViewMode::ThirdPerson => {
+                // Rocks fall between ticks too, but they are part of the
+                // terrain, so they move once per tick.
                 self.hf.build(scene, true, VOXEL_DIRT_HEIGHT);
                 let chase = self.mode == ViewMode::ThirdPerson;
                 let cam = match self.voxel_camera {
                     _ if chase => {
-                        let (p, jumped) = self.track_player(scene, 0.25);
+                        let (p, jumped) = self.track_player(0.25);
                         let yaw = self.track_yaw(scene, jumped, 0.12);
-                        let zoom = self.chase_zoom.step();
+                        let zoom = self.chase_zoom.step(self.frame_dt);
                         // Look a little ahead of him, and from higher up as
                         // the camera pulls away.
                         let ahead = 14.0 * zoom;
@@ -1222,8 +1427,8 @@ impl ModeRenderer {
                         Camera::looking_at(target, self.orbit_yaw, 520.0, 420.0, 0.72, w, h)
                     }
                     VoxelCamera::Follow => {
-                        let (p, _) = self.track_player(scene, 0.25);
-                        let zoom = self.follow_zoom.step();
+                        let (p, _) = self.track_player(0.25);
+                        let zoom = self.follow_zoom.step(self.frame_dt);
                         // Drift toward the middle of the field when far out,
                         // so the view isn't half empty near the edges.
                         let t = ((zoom - 1.0) / (Zoom::MAX - 1.0)).clamp(0.0, 1.0) * 0.8;
@@ -1234,17 +1439,41 @@ impl ModeRenderer {
                     }
                 };
                 let fog = 0x90B0D8;
-                render_heightfield(
-                    &self.hf,
-                    &cam,
-                    out,
-                    &mut self.scratch,
-                    &mut self.depth,
-                    w,
-                    h,
-                    Backdrop::Sky,
-                    fog,
-                );
+                // Keyed on the terrain itself, not the tick: walking through
+                // dug tunnels leaves it unchanged, so most frames reuse it.
+                let key = (self.hf.fingerprint(), self.orbit_yaw.to_bits(), w, h);
+                let still = !chase && self.voxel_camera == VoxelCamera::Overview;
+                let cached = still
+                    && self.terrain_cache.as_ref().is_some_and(|c| c.key == key);
+                if cached {
+                    let c = self.terrain_cache.as_ref().unwrap();
+                    out[..w * h].copy_from_slice(&c.colour);
+                    self.depth[..w * h].copy_from_slice(&c.depth);
+                } else {
+                    render_heightfield(
+                        &self.hf,
+                        &cam,
+                        out,
+                        &mut self.scratch,
+                        &mut self.depth,
+                        w,
+                        h,
+                        Backdrop::Sky,
+                        fog,
+                    );
+                    if still {
+                        let c = self.terrain_cache.get_or_insert_with(|| TerrainCache {
+                            key,
+                            colour: Vec::new(),
+                            depth: Vec::new(),
+                        });
+                        c.key = key;
+                        c.colour.clear();
+                        c.colour.extend_from_slice(&out[..w * h]);
+                        c.depth.clear();
+                        c.depth.extend_from_slice(&self.depth[..w * h]);
+                    }
+                }
                 // Characters stand up as cut-outs; rocks stay as raised blocks.
                 let style = BillboardStyle {
                     scale: 1.0,
@@ -1268,6 +1497,7 @@ impl ModeRenderer {
                     h,
                     &style,
                     &skip,
+                    &offsets,
                     fog,
                 );
                 draw_messages(scene, on_screen_text, out, w, h);
@@ -1275,7 +1505,7 @@ impl ModeRenderer {
             }
             ViewMode::FirstPerson => {
                 self.hf.build(scene, false, DIRT_HEIGHT);
-                let (p, jumped) = self.track_player(scene, 0.4);
+                let (p, jumped) = self.track_player(0.4);
                 if let Some(pl) = scene.player {
                     let wy = pl.cy - FIELD_TOP as f32;
                     self.hf.clear_around(pl.cx, wy, 7.0);
@@ -1330,9 +1560,10 @@ impl ModeRenderer {
                     h,
                     &style,
                     &skip,
+                    &offsets,
                     fog,
                 );
-                draw_pump_hud(out, w, h, firing, self.frame);
+                draw_pump_hud(out, w, h, firing, self.clock as u32);
                 draw_messages(scene, on_screen_text, out, w, h);
                 self.draw_overlays(out, w, h, arcade);
             }
@@ -1464,7 +1695,7 @@ mod tests {
             r.zoom_by(0.5);
         }
         assert_eq!(r.follow_zoom.target, Zoom::MIN);
-        let first = r.follow_zoom.step();
+        let first = r.follow_zoom.step(1.0 / 60.0);
         assert!(first < Zoom::MAX && first > Zoom::MIN);
         r.mode = ViewMode::ThirdPerson;
         assert_eq!(r.chase_zoom.target, 1.0);
@@ -1521,6 +1752,20 @@ mod tests {
     }
 
     #[test]
+    fn third_person_camera_moves_while_the_terrain_stands_still() {
+        let mut scene = synthetic_scene();
+        let arcade = vec![0u32; W * H];
+        let mut r = ModeRenderer::new(ViewMode::ThirdPerson);
+        let mut frames = vec![vec![0u32; VIEW3D_W * VIEW3D_H]; 2];
+        r.render(&scene, &arcade, &mut frames[0]);
+        if let Some(p) = scene.player.as_mut() {
+            p.cy -= 20.0;
+        }
+        r.render(&scene, &arcade, &mut frames[1]);
+        assert!(frames[0] != frames[1]);
+    }
+
+    #[test]
     fn output_size_follows_the_window_up_to_4k() {
         let mut r = ModeRenderer::new(ViewMode::Voxel);
         r.set_output_size(1280, 720);
@@ -1535,12 +1780,51 @@ mod tests {
     }
 
     #[test]
+    fn frames_between_ticks_ease_sprites_and_camera() {
+        let scene = synthetic_scene();
+        let mut prev = Motion::of(&scene);
+        // Last tick everything was 2 pixels further left.
+        for s in &mut prev.sprites {
+            s.1 -= 2.0;
+        }
+        prev.player = prev.player.map(|(x, y)| (x - 2.0, y));
+        let mut r = ModeRenderer::new(ViewMode::FirstPerson);
+        let mut out = vec![0u32; VIEW3D_W * VIEW3D_H];
+        r.set_output_size(VIEW3D_W, VIEW3D_H);
+        r.render_between(
+            &scene,
+            Some(&prev),
+            0.25,
+            1.0 / 240.0,
+            &[0; W * H],
+            &mut out,
+        );
+        let p = scene.player.unwrap();
+        let eased = r.eased_player.unwrap();
+        assert!((eased.cx - (p.cx - 1.5)).abs() < 1e-4);
+        // Smoothing per frame shrinks with shorter frames.
+        assert!(rate_for_frame(0.4, 1.0 / 240.0) < rate_for_frame(0.4, 1.0 / 60.0));
+        assert!((rate_for_frame(0.4, 1.0 / 60.0) - 0.4).abs() < 1e-5);
+        // A jump is not eased.
+        assert_eq!(lerp_point((0.0, 0.0), (50.0, 0.0), 0.5), (50.0, 0.0));
+    }
+
+    #[test]
+    fn fps_counter_draws_lit_digits() {
+        let mut out = vec![0u32; 200 * 50];
+        draw_counter(&mut out, 200, 50, "240 FPS", 2, 2, 2, 0xFFFFFF);
+        assert!(out.iter().filter(|&&p| p == 0xFFFFFF).count() > 40);
+    }
+
+    #[test]
     fn camera_holds_still_while_no_player_is_on_the_field() {
         let mut scene = synthetic_scene();
         let mut r = ModeRenderer::new(ViewMode::FirstPerson);
-        let first = r.track_player(&scene, 0.4).0;
+        r.eased_player = scene.player;
+        let first = r.track_player(0.4).0;
         scene.player = None;
-        assert_eq!(r.track_player(&scene, 0.4), (first, false));
+        r.eased_player = None;
+        assert_eq!(r.track_player(0.4), (first, false));
     }
 
     #[test]

@@ -193,6 +193,8 @@ pub struct HdArt {
 }
 
 pub struct Scene {
+    /// Counts `update` calls, so renderers can tell when the scene changed.
+    pub generation: u64,
     /// Replacement art from a texture pack, if one is loaded.
     pub hd: Option<HdArt>,
     /// Background (dirt/sky) colour of every screen pixel.
@@ -231,6 +233,7 @@ fn is_dark(rgb: u32) -> bool {
 impl Scene {
     pub fn new() -> Self {
         Self {
+            generation: 0,
             hd: None,
             bg: vec![0; W * H],
             fg: vec![0; W * H],
@@ -253,6 +256,7 @@ impl Scene {
     pub fn update(&mut self, shared_ram: &[u8; 0x2000], video_latch: u8, roms: &DigDugRoms) {
         let r = |addr: u16| shared_ram[(addr - 0x8000) as usize];
         self.hd = None;
+        self.generation = self.generation.wrapping_add(1);
         self.extract_tiles(shared_ram, video_latch, roms);
         self.extract_sprites(shared_ram, roms);
         self.in_game = (r(0x8400) & 0x40) != 0;
