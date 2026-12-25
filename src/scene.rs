@@ -22,6 +22,10 @@ pub const PLAYER_SPRITE: usize = 17;
 /// Sprite slots used for rocks and for Pookas/Fygars (seen in real-ROM runs).
 pub const ROCK_SLOTS: std::ops::RangeInclusive<usize> = 30..=37;
 pub const ENEMY_SLOTS: std::ops::RangeInclusive<usize> = 50..=57;
+/// Dig Dug's pump hose. (Fygar's fire is slots 18-28 and must stay visible.)
+pub const HOSE_SLOTS: std::ops::RangeInclusive<usize> = 1..=3;
+/// Colour given to eyes, which the arcade leaves see-through.
+pub const EYE_BLACK: u32 = 0xFF05_0505;
 
 /// Foreground tile codes inside the dirt rows.
 pub const TILE_SOLID_DIRT: u8 = 0x7F;
@@ -45,6 +49,8 @@ pub enum Cell {
 #[derive(Clone, Debug)]
 pub struct SpriteImage {
     pub slot: usize,
+    /// The hardware's own picture number for this sprite.
+    pub code: u8,
     /// Screen position of the image's top-left pixel.
     pub x: i32,
     pub y: i32,
@@ -79,8 +85,77 @@ impl SpriteImage {
         }
         Self {
             slot: self.slot,
+            code: self.code,
             x: self.x + x0 as i32,
             y: self.y + y0 as i32,
+            w,
+            h,
+            pixels,
+        }
+    }
+
+    /// True for the pictures that spell PLAYER 1, READY and GAME OVER.
+    /// ($69, in the middle of them, is the surface flower.)
+    pub fn is_message(&self) -> bool {
+        matches!(self.code, 0x66..=0x68 | 0x6A..=0x71)
+    }
+
+    /// Fills holes closed in by the sprite's own art. The arcade leaves eyes
+    /// transparent because the tunnel behind them is black; in 3D you would
+    /// see the scenery through them. Gaps open to the edge stay clear.
+    pub fn with_solid_eyes(mut self) -> Self {
+        let (w, h) = (self.w, self.h);
+        let mut outside = vec![false; w * h];
+        let mut todo: Vec<(usize, usize)> = (0..w)
+            .flat_map(|x| [(x, 0), (x, h - 1)])
+            .chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]))
+            .collect();
+        while let Some((x, y)) = todo.pop() {
+            let i = y * w + x;
+            if outside[i] || self.pixels[i] != 0 {
+                continue;
+            }
+            outside[i] = true;
+            if x > 0 {
+                todo.push((x - 1, y));
+            }
+            if y > 0 {
+                todo.push((x, y - 1));
+            }
+            if x + 1 < w {
+                todo.push((x + 1, y));
+            }
+            if y + 1 < h {
+                todo.push((x, y + 1));
+            }
+        }
+        for (p, out) in self.pixels.iter_mut().zip(outside) {
+            if *p == 0 && !out {
+                *p = EYE_BLACK;
+            }
+        }
+        self
+    }
+
+    /// Dig Dug's up/down pictures lie on their side, head to the left. This
+    /// stands them up for views that turn with him; others are unchanged.
+    pub fn upright_player(&self) -> Self {
+        if !matches!(self.code, 0x00 | 0x01 | 0x04 | 0x05 | 0x08 | 0x09 | 0x10) {
+            return self.clone();
+        }
+        let (w, h) = (self.h, self.w);
+        let mut pixels = vec![0; w * h];
+        for y in 0..self.h {
+            for x in 0..self.w {
+                pixels[x * w + (w - 1 - y)] = self.pixels[y * self.w + x];
+            }
+        }
+        let (cx, cy) = self.center();
+        Self {
+            slot: self.slot,
+            code: self.code,
+            x: (cx - w as f32 / 2.0).round() as i32,
+            y: (cy - h as f32 / 2.0).round() as i32,
             w,
             h,
             pixels,
@@ -298,6 +373,7 @@ impl Scene {
             let (w, h) = ((max_x - min_x) as usize, (max_y - min_y) as usize);
             let mut img = SpriteImage {
                 slot: idx,
+                code: raw_code,
                 x: min_x,
                 y: min_y,
                 w,
@@ -337,7 +413,9 @@ impl Scene {
                 }
             }
             if any {
-                self.sprites.push(img.trimmed());
+                let img = img.trimmed();
+                let has_eyes = idx == PLAYER_SPRITE || ENEMY_SLOTS.contains(&idx);
+                self.sprites.push(if has_eyes { img.with_solid_eyes() } else { img });
             }
         }
     }
@@ -464,6 +542,7 @@ pub fn synthetic_scene() -> Scene {
     let mut blob = |slot: usize, x: i32, y: i32, rgb: u32| {
         let mut img = SpriteImage {
             slot,
+            code: 0x02,
             x,
             y,
             w: 16,
@@ -576,6 +655,7 @@ mod tests {
         pixels[25 * 32 + 9] = 1;
         let img = SpriteImage {
             slot: 3,
+            code: 0,
             x: 100,
             y: 50,
             w: 32,
@@ -585,6 +665,37 @@ mod tests {
         .trimmed();
         assert_eq!((img.x, img.y, img.w, img.h), (105, 70, 5, 6));
         assert_eq!(img.pixels[0], 1);
+    }
+
+    fn art(code: u8, rows: &[&str]) -> SpriteImage {
+        SpriteImage {
+            slot: PLAYER_SPRITE,
+            code,
+            x: 0,
+            y: 0,
+            w: rows[0].len(),
+            h: rows.len(),
+            pixels: rows
+                .iter()
+                .flat_map(|r| r.bytes().map(|b| if b == b'.' { 0 } else { b as u32 }))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn eyes_become_solid_but_open_gaps_stay_clear() {
+        let s = art(2, &[".####", "#.#..", "#####"]).with_solid_eyes();
+        assert_eq!(s.pixels[5 + 1], EYE_BLACK);
+        assert_eq!((s.pixels[0], s.pixels[5 + 3], s.pixels[5 + 4]), (0, 0, 0));
+    }
+
+    #[test]
+    fn sideways_player_pictures_stand_up_with_the_head_on_top() {
+        // H = head at the left, F = feet at the right.
+        let s = art(0x00, &["H.F", "H.F"]).upright_player();
+        assert_eq!((s.w, s.h), (2, 3));
+        assert_eq!((s.pixels[0], s.pixels[5]), (b'H' as u32, b'F' as u32));
+        assert_eq!(art(0x02, &["H.F"]).upright_player().w, 3);
     }
 
     #[test]

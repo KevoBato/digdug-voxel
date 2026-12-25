@@ -21,15 +21,15 @@ use minifb::{Key, KeyRepeat, Window, WindowOptions};
 // `--3d-4k` lets the voxel and first-person views draw up to 3840x2160
 // (they stop at 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [Q/E] Orbit  [M] Map";
+    "[F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map";
 
 fn window_title(renderer: &ModeRenderer) -> String {
     let extra = match renderer.mode {
         ViewMode::Voxel => format!(" ({:?} camera)", renderer.voxel_camera),
-        ViewMode::FirstPerson if renderer.relative_controls => {
+        m if m.turns_with_player() && renderer.relative_controls => {
             " (turn controls, [T] to switch)".to_string()
         }
-        ViewMode::FirstPerson => " (screen-direction controls, [T] to switch)".to_string(),
+        m if m.turns_with_player() => " (screen-direction controls, [T] to switch)".to_string(),
         _ => String::new(),
     };
     format!(
@@ -93,15 +93,20 @@ fn snapshot_modes(machine: &mut DigDugMachine, mut hd3d: Option<Hd3d>) {
             VIEW3D_H,
         )
         .expect("write screenshot");
-        let views: [(&str, ViewMode, VoxelCamera); 4] = [
-            ("classic", ViewMode::Classic, VoxelCamera::Overview),
-            ("voxel_overview", ViewMode::Voxel, VoxelCamera::Overview),
-            ("voxel_follow", ViewMode::Voxel, VoxelCamera::Follow),
-            ("first_person", ViewMode::FirstPerson, VoxelCamera::Overview),
+        let (over, follow) = (VoxelCamera::Overview, VoxelCamera::Follow);
+        let views: [(&str, ViewMode, VoxelCamera, f32); 7] = [
+            ("classic", ViewMode::Classic, over, 1.0),
+            ("voxel_overview", ViewMode::Voxel, over, 1.0),
+            ("voxel_follow", ViewMode::Voxel, follow, 1.0),
+            ("voxel_follow_far", ViewMode::Voxel, follow, 2.2),
+            ("first_person", ViewMode::FirstPerson, over, 1.0),
+            ("third_person", ViewMode::ThirdPerson, over, 1.0),
+            ("third_person_far", ViewMode::ThirdPerson, over, 2.2),
         ];
-        for (name, mode, cam) in views {
+        for (name, mode, cam, zoom) in views {
             let mut r = ModeRenderer::new(mode);
             r.voxel_camera = cam;
+            r.set_zoom(zoom);
             r.set_output_size(shot_w, shot_h);
             let (w, h) = r.render(&scene, &arcade_fb[..], &mut out);
             save_png(
@@ -155,7 +160,7 @@ fn show_frame(
     match renderer.mode {
         ViewMode::Classic => present(window, machine, arcade_fb, window_fb, None, show_telemetry),
         ViewMode::Widescreen => present(window, machine, arcade_fb, window_fb, Some(wide), false),
-        ViewMode::Voxel | ViewMode::FirstPerson => {
+        ViewMode::Voxel | ViewMode::FirstPerson | ViewMode::ThirdPerson => {
             scene.update(
                 &machine.bus.shared_ram,
                 machine.bus.video_latch,
@@ -269,7 +274,7 @@ fn main() {
         match args.get(i + 1).and_then(|m| ViewMode::parse(m)) {
             Some(m) => mode = m,
             None => {
-                eprintln!("digdug: --mode needs classic, wide, voxel or fp");
+                eprintln!("digdug: --mode needs classic, wide, voxel, fp or third-person");
                 std::process::exit(64);
             }
         }
@@ -555,6 +560,7 @@ fn main() {
             (Key::F2, ViewMode::Widescreen),
             (Key::F3, ViewMode::Voxel),
             (Key::F4, ViewMode::FirstPerson),
+            (Key::F6, ViewMode::ThirdPerson),
         ] {
             if window.is_key_pressed(key, KeyRepeat::No) {
                 renderer.mode = m;
@@ -565,6 +571,21 @@ fn main() {
                 VoxelCamera::Overview => VoxelCamera::Follow,
                 VoxelCamera::Follow => VoxelCamera::Overview,
             };
+        }
+        // Zoom: the wheel moves in steps, held keys glide.
+        let held = |keys: [Key; 3]| keys.iter().any(|k| window.is_key_down(*k));
+        let mut zoom = 1.0f32;
+        if let Some((_, notches)) = window.get_scroll_wheel() {
+            zoom *= 1.15f32.powf(-(notches / 12.0).clamp(-4.0, 4.0));
+        }
+        if held([Key::Minus, Key::NumPadMinus, Key::PageDown]) {
+            zoom *= 1.025;
+        }
+        if held([Key::Equal, Key::NumPadPlus, Key::PageUp]) {
+            zoom /= 1.025;
+        }
+        if zoom != 1.0 {
+            renderer.zoom_by(zoom);
         }
         if window.is_key_pressed(Key::M, KeyRepeat::No) {
             renderer.show_map = !renderer.show_map;
@@ -648,9 +669,9 @@ fn main() {
 
         // Arcade cabinet inputs (4-way priority on joystick)
         let mut buttons = 0u8;
-        let fp_turns = renderer.mode == ViewMode::FirstPerson && renderer.relative_controls;
+        let fp_turns = renderer.mode.turns_with_player() && renderer.relative_controls;
         if let (true, Some(player)) = (fp_turns, scene.player) {
-            // First-person: up/down = forward/back, left/right = turn.
+            // First- and third-person: up/down = forward/back, left/right = turn.
             buttons |= relative.map(
                 player.facing,
                 window.is_key_down(Key::Up) || window.is_key_down(Key::W),

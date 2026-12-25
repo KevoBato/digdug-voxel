@@ -267,6 +267,7 @@ mod tests {
         ram[0x1381 + at] = 160; // screen y = 121
         let mut scene = Scene::new();
         scene.sprites.push(crate::scene::SpriteImage {
+            code: 0,
             slot: 17,
             x: 84,
             y: 121,

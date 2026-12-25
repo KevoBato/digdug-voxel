@@ -53,12 +53,14 @@ All the original keys still work (5 coin, 1 start, arrows/WASD, Space pump, R re
 | F3 | Voxel 3D diorama |
 | F4 | First-person from Dig Dug's eyes |
 | F5 | Voxel camera: whole field or follow Dig Dug |
+| F6 | Third-person: a chase camera behind Dig Dug (`--mode third-person`) |
+| Mouse wheel, + / -, Page Up / Page Down | Zoom the follow and third-person cameras; each keeps its own level while the game runs |
 | Q / E | Turn the voxel camera around the field |
 | M | Map of the original screen in the corner (3D modes) |
-| T | First-person controls: turn-style or screen-direction |
+| T | First- and third-person controls: turn-style or screen-direction |
 | --fullscreen | Borderless fullscreen at the monitor size (from the voxel branch) |
 
-First-person turn controls: Up = walk forward, Down = turn around, Left/Right =
+Turn controls (first- and third-person): Up = walk forward, Down = turn around, Left/Right =
 turn. Hold a turn key until Dig Dug reaches the next grid line, just like the
 arcade joystick.
 
