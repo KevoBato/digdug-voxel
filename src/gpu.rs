@@ -132,6 +132,7 @@ mod older {
         fn glDepthMask(on: u8);
         fn glDisable(what: u32);
         fn glDrawArrays(shape: u32, first: i32, count: i32);
+        fn glDrawElements(shape: u32, count: i32, kind: u32, first: *const c_void);
         fn glEnable(what: u32);
         fn glGenTextures(n: i32, out: *mut u32);
         fn glGetString(what: u32) -> *const u8;
@@ -140,6 +141,7 @@ mod older {
             target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32,
             pixels: *const c_void
         );
+        fn glTexSubImage2D(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, pixels: *const c_void);
         fn glTexParameteri(target: u32, name: u32, value: i32);
         fn glViewport(x: i32, y: i32, w: i32, h: i32);
     }
