@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
+use crate::boulder;
 use crate::modes::{fog_amount, mix_rgb, scale_rgb, Camera, Heightfield};
 use crate::scene::{SpriteImage, ENEMY_SLOTS, FIELD_ROWS, FIELD_TOP, PLAYER_SPRITE, ROCK_SLOTS};
 
@@ -683,7 +684,35 @@ pub struct Figure {
     /// How much nearer to count him than he is, against the terrain, so the
     /// near edge of his tunnel doesn't hide his legs.
     pub lead: f32,
+    /// Below 0, each part of it fades by its own distance.
     pub fog: f32,
+    /// Colour of the light on it.
+    pub tint: [f32; 3],
+    /// How much darker it gets toward the ground it stands on.
+    pub foot: f32,
+    /// Set for shapes made anew all the time: only the last one with the
+    /// same number is worth keeping.
+    pub loose: Option<u8>,
+}
+
+/// Height over which `foot` fades out.
+pub const FOOT: f32 = 5.0;
+
+impl Figure {
+    /// Loose shapes whose corners are already places in the world.
+    pub fn loose(number: u8, model: Arc<Model>) -> Self {
+        Self {
+            model,
+            at: [0.0; 3],
+            axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            light: [0.72, 0.96, 0.80, 0.90, 1.08, 0.5],
+            lead: 0.0,
+            fog: if number == 0 { -1.0 } else { 0.0 },
+            tint: [1.0; 3],
+            foot: 0.0,
+            loose: Some(number),
+        }
+    }
 }
 
 /// Where and how to stand a figure.
@@ -744,18 +773,32 @@ pub fn place(models: &mut Figures, hf: &Heightfield, cam: &Camera, sprite: &Spri
         at[2] += 3.0 * ts * stand.scale;
     }
     // Light from above, and from the lower left of the arcade screen.
-    let lit = |n: [f32; 3]| 0.91 + 0.17 * n[2] - 0.05 * n[0] + 0.07 * n[1];
+    let fine = hf.detail.is_some();
+    let lit = |n: [f32; 3]| {
+        if fine {
+            // The detailed dirt's light comes from the left and above.
+            0.88 + 0.20 * n[2] - 0.09 * n[0] + 0.05 * n[1]
+        } else {
+            0.91 + 0.17 * n[2] - 0.05 * n[0] + 0.07 * n[1]
+        }
+    };
     let minus = |v: [f32; 3]| v.map(|k| -k);
     let light = [ahead, minus(ahead), left, minus(left), up, minus(up)].map(lit);
     let flat = if matches!(pose, Pose::Squashed { .. } | Pose::Crushed) { 0.5 } else { 1.0 };
     let tall = up.map(|v| v * flat);
     Some(Figure {
-        model: models.model(pose, sprite),
+        model: match pose {
+            Pose::Rock { stage, sunk } if fine => boulder::model(stage, sunk, sprite.slot),
+            _ => models.model(pose, sprite),
+        },
         at,
         axes: [ahead, left, tall].map(|a| a.map(|v| v * stand.scale)),
         light,
         lead: if stand.over_dirt { lead(hf, cam, z) } else { 0.0 },
         fog: fog_amount(cam, z).min(1.0),
+        tint: [1.0; 3],
+        foot: if fine { 0.30 } else { 0.0 },
+        loose: None,
     })
 }
 
@@ -764,7 +807,23 @@ pub fn draw(list: &[Figure], cam: &Camera, out: &mut [u32], depth: &mut [f32], w
     let (f, r) = cam.basis();
     let focal = cam.focal(w);
     for fig in list {
+        // Detailed shapes have many faces, so skip those turned away.
+        let cull = fig.foot > 0.0 || fig.loose.is_some();
         'faces: for face in &fig.model.faces {
+            if cull {
+                let axis = usize::from(face.dir / 2);
+                let out = if face.dir % 2 == 0 { 1.0 } else { -1.0 };
+                let c = face.corners[0];
+                let toward: f32 = (0..3)
+                    .map(|k| {
+                        let at = fig.at[k] + (0..3).map(|a| fig.axes[a][k] * c[a]).sum::<f32>();
+                        fig.axes[axis][k] * ([cam.x, cam.y, cam.z][k] - at)
+                    })
+                    .sum();
+                if toward * out <= 0.0 {
+                    continue;
+                }
+            }
             let mut nearest = 0.0;
             let mut points = [(0.0f32, 0.0f32); 4];
             for (p, c) in points.iter_mut().zip(face.corners) {
@@ -778,7 +837,20 @@ pub fn draw(list: &[Figure], cam: &Camera, out: &mut [u32], depth: &mut [f32], w
                 let lateral = x * r.0 + y * r.1;
                 *p = (w as f32 / 2.0 + lateral * focal / z, cam.horizon + (cam.z - at(2)) * focal / z);
             }
-            let rgb = mix_rgb(scale_rgb(face.rgb, fig.light[face.dir as usize]), fog, fig.fog);
+            let mut light = fig.light[face.dir as usize];
+            if fig.foot > 0.0 {
+                let high = (0..3).map(|a| fig.axes[a][2] * face.corners[2][a]).sum::<f32>();
+                let t = (high / FOOT).clamp(0.0, 1.0);
+                light *= 1.0 - fig.foot * (1.0 - t) * (1.0 - t);
+            }
+            let rgb = if fig.tint == [1.0; 3] {
+                scale_rgb(face.rgb, light)
+            } else {
+                let part = |k: usize, s: u32| (((face.rgb >> s & 0xFF) as f32 * light * fig.tint[k]).min(255.0) as u32) << s;
+                part(0, 16) | part(1, 8) | part(2, 0)
+            };
+            let haze = if fig.fog < 0.0 { fog_amount(cam, nearest).min(1.0) } else { fig.fog };
+            let rgb = mix_rgb(rgb, fog, haze);
             fill(&points, nearest - fig.lead, rgb, out, depth, w, h);
         }
     }

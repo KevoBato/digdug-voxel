@@ -35,7 +35,7 @@ const COUNTER_RGB: u32 = 0x60FF60;
 // `--3d-4k` lets the 3D views draw up to 3840x2160 with `--cpu` (they stop at
 // 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[Esc] Menu  [F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel characters  [F10] FPS  [F11] Full screen";
+    "[Esc] Menu  [F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel characters  [N] Detailed dirt  [F10] FPS  [F11] Full screen";
 
 /// Draws the open menu for a picture of the given size.
 type MenuPainter<'a> = &'a dyn Fn(usize, usize) -> Vec<Overlay>;
@@ -121,18 +121,24 @@ fn snapshot_modes(machine: &mut DigDugMachine, mut hd3d: Option<Hd3d>) {
             ("third_person_far", ViewMode::ThirdPerson, over, 2.2),
         ];
         for (name, mode, cam, zoom) in views {
-            let mut r = ModeRenderer::new(mode);
-            r.voxel_camera = cam;
-            r.set_zoom(zoom);
-            r.set_output_size(shot_w, shot_h);
-            let (w, h) = r.render(&scene, &arcade_fb[..], &mut out);
-            save_png(
-                &dir.join(format!("frame{f}_{name}.png")),
-                &out[..w * h],
-                w,
-                h,
-            )
-            .expect("write screenshot");
+            for look in ["", "_detailed"] {
+                if look != "" && !mode.is_3d() {
+                    continue;
+                }
+                let mut r = ModeRenderer::new(mode);
+                r.voxel_camera = cam;
+                r.set_zoom(zoom);
+                r.detailed = look == "_detailed";
+                r.set_output_size(shot_w, shot_h);
+                let (w, h) = r.render(&scene, &arcade_fb[..], &mut out);
+                save_png(
+                    &dir.join(format!("frame{f}_{name}{look}.png")),
+                    &out[..w * h],
+                    w,
+                    h,
+                )
+                .expect("write screenshot");
+            }
         }
         println!(
             "  frame {f}: in_game={} player={:?} sprites={}",
@@ -426,6 +432,11 @@ fn main() {
     }
     settings.fullscreen = display.fullscreen;
     settings.show_fps |= args.iter().any(|a| a == "--show-fps");
+    settings.detail &= !args.iter().any(|a| a == "--plain-dirt");
+    if settings.detail {
+        // Ready before a 3D view first needs it.
+        std::thread::spawn(digdug_re::detail::prepare);
+    }
     let mut mode = settings.view;
     if let Some(i) = args.iter().position(|a| a == "--mode") {
         match args.get(i + 1).and_then(|m| ViewMode::parse(m)) {
@@ -859,6 +870,9 @@ fn main() {
             }
             if window.is_key_pressed(Key::V, KeyRepeat::No) {
                 settings.figures = !settings.figures;
+            }
+            if window.is_key_pressed(Key::N, KeyRepeat::No) {
+                settings.detail = !settings.detail;
             }
             if window.is_key_pressed(Key::T, KeyRepeat::No) {
                 settings.turn_controls = !settings.turn_controls;

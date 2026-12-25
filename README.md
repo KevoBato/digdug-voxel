@@ -69,6 +69,7 @@ for you.
 | **`Q`** / **`E`** | Turn the voxel camera |
 | **`M`** | Show or hide the small map in the 3D views |
 | **`V`** | 3D or flat characters |
+| **`N`** | Detailed or plain dirt and rocks in the 3D views, with soft shadows and glow |
 | **`T`** | First- and third-person steering: turn left and right, or move in map directions |
 | **`Tab`** | Show or hide the hardware and memory inspector (classic view, in a window) |
 | **`F10`** | Show or hide the frame rate |
@@ -110,6 +111,7 @@ zone. Lives and difficulty change with the next new game. Settings are kept in `
 | `--show-fps` | Show the frame rate |
 | `--cpu` | Draw on the processor instead of the graphics card |
 | `--3d-4k` | With `--cpu`, draw the 3D views at up to 3840x2160 instead of 1920x1080 |
+| `--plain-dirt` | Start with the plain dirt and rocks |
 | `--settings FILE` | Keep settings in another file |
 
 To make a pack, run `digdug --dump-art art_dump`, then replace the PNGs with larger ones of the same
@@ -252,6 +254,9 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | [`src/pad.rs`](src/pad.rs) | Controller input |
 | [`src/modes.rs`](src/modes.rs) | Widescreen, voxel, first-person and third-person views and their cameras |
 | [`src/figures.rs`](src/figures.rs) | Voxel characters and rocks |
+| [`src/detail.rs`](src/detail.rs) | Detailed dirt: pebbles, cracks, rough walls, roots and soft shade |
+| [`src/boulder.rs`](src/boulder.rs), [`src/crumbs.rs`](src/crumbs.rs) | Detailed rocks, and loose bits that fly and settle |
+| [`src/light.rs`](src/light.rs) | Shadows and glows that move with the characters |
 | [`src/gpu.rs`](src/gpu.rs) | Drawing the 3D views on the graphics card |
 | [`src/setup_screen.rs`](src/setup_screen.rs) | The Windows screen that asks for `digdug.zip` |
 | [`src/mobile.rs`](src/mobile.rs), [`src/ios.rs`](src/ios.rs), [`ios/`](ios) | iPhone app |

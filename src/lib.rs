@@ -1,6 +1,9 @@
 pub mod audio;
+pub mod boulder;
+pub mod crumbs;
 pub mod decomp;
 pub mod disasm;
+pub mod detail;
 pub mod display;
 pub mod figures;
 pub mod frame_clock;
@@ -10,6 +13,7 @@ pub mod hd;
 pub mod hd3d;
 #[cfg(target_os = "ios")]
 pub mod ios;
+pub mod light;
 pub mod menu;
 pub mod mobile;
 pub mod modes;

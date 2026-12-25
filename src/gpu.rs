@@ -58,9 +58,11 @@ mod es {
     pub const GL_DEPTH_TEST: u32 = 0x0B71;
     pub const GL_FLOAT: u32 = 0x1406;
     pub const GL_LESS: u32 = 0x0201;
+    pub const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
     pub const GL_NEAREST: u32 = 0x2600;
     pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
     pub const GL_RENDERER: u32 = 0x1F01;
+    pub const GL_REPEAT: u32 = 0x2901;
     pub const GL_SRC_ALPHA: u32 = 0x0302;
     pub const GL_TEXTURE_2D: u32 = 0x0DE1;
     pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -69,6 +71,7 @@ mod es {
     pub const GL_TEXTURE_WRAP_T: u32 = 0x2803;
     pub const GL_TRIANGLES: u32 = 0x0004;
     pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    pub const GL_UNSIGNED_INT: u32 = 0x1405;
 
     #[link(name = "OpenGLES", kind = "framework")]
     extern "C" {
@@ -80,6 +83,7 @@ mod es {
         pub fn glDepthMask(on: u8);
         pub fn glDisable(what: u32);
         pub fn glDrawArrays(shape: u32, first: i32, count: i32);
+        pub fn glDrawElements(shape: u32, count: i32, kind: u32, first: *const c_void);
         pub fn glEnable(what: u32);
         pub fn glGenTextures(n: i32, out: *mut u32);
         pub fn glGetString(what: u32) -> *const u8;
@@ -87,6 +91,9 @@ mod es {
         pub fn glTexImage2D(
             target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32,
             pixels: *const c_void,
+        );
+        pub fn glTexSubImage2D(
+            target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, pixels: *const c_void,
         );
         pub fn glTexParameteri(target: u32, name: u32, value: i32);
         pub fn glViewport(x: i32, y: i32, w: i32, h: i32);
@@ -109,7 +116,9 @@ mod card {
     #[cfg(target_os = "ios")]
     use super::es::*;
 
+    use crate::detail::{self, Detail};
     use crate::figures::{Figure, Model};
+    use crate::light::{Lights, MAX_GLOWS, MAX_SHADES};
     use crate::modes::{strip_on_black, Heightfield, Overlay, Plan};
     use crate::scene::{EYE_BLACK, FIELD_ROWS, FIELD_TOP, H, W};
     use crate::terrain_mesh;
@@ -118,8 +127,10 @@ mod card {
     /// How pictures are kept: Apple takes BGRA pixels only for plain RGBA.
     const STORED: i32 = if cfg!(target_os = "ios") { 0x1908 } else { 0x8058 };
     const CLAMP_TO_EDGE: i32 = 0x812F;
+    const TEXTURE_MAX_LEVEL: u32 = 0x813D;
     const TEXTURE0: u32 = 0x84C0;
     const ARRAY_BUFFER: u32 = 0x8892;
+    const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
     const STREAM_DRAW: u32 = 0x88E0;
     const FRAGMENT_SHADER: u32 = 0x8B30;
     const VERTEX_SHADER: u32 = 0x8B31;
@@ -187,6 +198,7 @@ mod card {
         glUniform2f: fn(i32, f32, f32);
         glUniform3f: fn(i32, f32, f32, f32);
         glUniform4f: fn(i32, f32, f32, f32, f32);
+        glUniform4fv: fn(i32, i32, *const f32);
         glUseProgram: fn(u32);
         glVertexAttribPointer: fn(u32, i32, u32, u8, i32, *const c_void);
     }
@@ -266,6 +278,95 @@ void main() {
     colour = vec4(mix(scaled(c, shade), fog, min(t, 1.0)), 1.0);
 }";
 
+    // The detailed dirt. Tops come from `fine`, which has its shade in it;
+    // tall walls are the layer's colour under a pattern of stones. The sums
+    // are those of `detail::render_column` and `Lights::at`.
+    const FINE_FRAGMENT: &str = "#version 330
+uniform sampler2D fine;
+uniform sampler2D plain;
+uniform sampler2D layer;
+uniform sampler2D stones;
+uniform vec3 fog;
+uniform vec2 haze;       // start, far
+uniform float dirt;
+uniform float ambient;
+uniform int shades;
+uniform int glows;
+uniform vec4 shade_at[MAX_SHADES];     // place, radius
+uniform vec4 shade_throw[MAX_SHADES];  // throw, strength
+uniform vec4 glow_at[MAX_GLOWS];       // place, radius
+uniform vec4 glow_rgb[MAX_GLOWS];      // colour, over
+in vec3 world;
+in float dist;
+flat in vec2 kind;
+out vec4 colour;
+const vec2 FINE = vec2(FINE_W, FINE_H);
+float mirrored(float x, float size) {
+    float m = x - floor(x / (2.0 * size)) * 2.0 * size;
+    return m < size ? m : 2.0 * size - m;
+}
+vec3 top(vec2 p, vec2 dx, vec2 dy) {
+    if (p.x >= 0.0 && p.y >= 0.0 && p.x < FINE.x && p.y < FINE.y) {
+        return textureGrad(fine, p / FINE, dx / FINE, dy / FINE).rgb;
+    }
+    float y = p.y < FINE.y ? max(p.y, 0.5) : FINE.y - mirrored(p.y - FINE.y, DEEP);
+    return textureGrad(plain, vec2(mirrored(p.x, FINE.x), y) / FINE, dx / FINE, dy / FINE).rgb * 0.6;
+}
+vec3 light(vec3 p) {
+    float dim = ambient;
+    for (int i = 0; i < shades; i++) {
+        vec4 at = shade_at[i];
+        vec3 th = shade_throw[i].xyz;
+        vec2 d = p.xy - at.xy;
+        float t = clamp(dot(d, th.xy) / max(dot(th.xy, th.xy), 0.01), 0.0, 1.0);
+        float far = length(d - th.xy * t) / (at.w * (1.0 - 0.3 * t));
+        if (far < 1.0) {
+            float above = clamp((p.z - at.z - 0.8) / 2.0, 0.0, 1.0);
+            dim *= 1.0 - th.z * (1.0 - smoothstep(0.25, 1.0, far)) * (1.0 - above) * (1.0 - 0.45 * t);
+        }
+    }
+    vec3 sum = vec3(dim);
+    float surface = smoothstep(dirt - 1.2, dirt, p.z);
+    for (int i = 0; i < glows; i++) {
+        vec3 d = p - glow_at[i].xyz;
+        float near = max(1.0 - dot(d, d) / (glow_at[i].w * glow_at[i].w), 0.0);
+        sum += glow_rgb[i].rgb * near * near * mix(1.0, glow_rgb[i].w, surface);
+    }
+    return sum;
+}
+void main() {
+    if (dist > haze.y) discard;
+    vec3 p = world * D;
+    vec3 dx = dFdx(p);
+    vec3 dy = dFdy(p);
+    int side = int(kind.x + 0.5);
+    float owner = floor(kind.y + 0.5) + 0.5;
+    vec3 c;
+    if (side == 0) {
+        c = top(p.xy, dx.xy, dy.xy);
+    } else {
+        bool across = side == 1 || side == 3;
+        vec2 cell = across ? vec2(owner, p.y) : vec2(p.x, owner);
+        float along = across ? p.y : p.x;
+        int facing = across ? (p.x < owner ? 0 : 1) : (p.y < owner ? 2 : 3);
+        float bright = facing == 0 ? SIDE0 : facing == 1 ? SIDE1 : facing == 2 ? SIDE2 : SIDE3;
+        if (side >= 3) {
+            vec2 soil = vec2(mirrored(floor(cell.x / D), FIELD.x), clamp(floor(cell.y / D), 0.0, FIELD.y - 1.0));
+            vec2 size = vec2(WALL_W, WALL_H);
+            vec2 at = vec2(along + float(facing) * 61.0, clamp((dirt - world.z) * D, 0.0, size.y - 0.5));
+            vec2 gx = vec2(across ? dx.y : dx.x, dx.z);
+            vec2 gy = vec2(across ? dy.y : dy.x, dy.z);
+            vec4 stone = textureGrad(stones, at / size, gx / size, gy / size);
+            c = texelFetch(layer, ivec2(soil), 0).rgb * stone.a * (255.0 / 128.0) + stone.rgb;
+            c *= bright * (0.56 + 0.44 * smoothstep(0.0, 0.8 * dirt, world.z));
+        } else {
+            c = top(cell, dx.xy, dy.xy) * bright;
+        }
+    }
+    float t = min(pow(max((dist - haze.x) / (haze.y - haze.x), 0.0), 1.4), 1.0);
+    colour = vec4(mix(min(c, vec3(1.0)), fog, t) * (1.0 + (light(world) - 1.0) * (1.0 - t)), 1.0);
+}";
+
     const FIGURE_VERTEX: &str = "#version 330
 layout(location=0) in vec3 corner;
 layout(location=1) in float side;
@@ -276,7 +377,10 @@ uniform vec3 left;
 uniform vec3 up;
 uniform vec3 light_a;    // +x, -x, +y
 uniform vec3 light_b;    // -y, +z, -z
-uniform vec4 fog;        // colour, amount
+uniform vec4 fog;        // colour, amount (below 0: by distance)
+uniform vec2 haze;
+uniform vec3 tint;
+uniform float foot;
 uniform float lead;
 uniform vec3 eye;
 uniform vec4 basis;
@@ -286,10 +390,13 @@ flat out vec3 colour;
 void main() {
     int s = int(side + 0.5);
     float light = s < 3 ? light_a[s] : light_b[s - 3];
-    colour = mix(min(rgb * light, vec3(1.0)), fog.rgb, fog.a);
     vec3 p = at + ahead * corner.x + left * corner.y + up * corner.z;
     vec2 rel = p.xy - eye.xy;
     float z = dot(rel, basis.xy);
+    float low = 1.0 - clamp((p.z - at.z) / FOOT, 0.0, 1.0);
+    light *= 1.0 - foot * low * low;
+    float t = fog.a < 0.0 ? min(pow(max((z - haze.x) / (haze.y - haze.x), 0.0), 1.4), 1.0) : fog.a;
+    colour = mix(min(rgb * light * tint, vec3(1.0)), fog.rgb, t);
     float near = max(z - lead, clip.x);
     float a = (clip.y + clip.x) / (clip.y - clip.x);
     float b = -2.0 * clip.y * clip.x / (clip.y - clip.x);
@@ -390,6 +497,41 @@ void main() {
         vbo: u32,
     }
 
+    /// A figure's faces, those looking the same way together.
+    struct Shape {
+        buffers: Program,
+        /// Where the corners of each direction start.
+        starts: [i32; 7],
+        /// The place along its axis of the hindmost face of each direction.
+        edges: [f32; 6],
+        /// Keeping it keeps its address.
+        model: Arc<Model>,
+    }
+
+    /// Four-cornered pieces, and how many numbers of `Fine::order` they take.
+    struct Piece {
+        shape: Program,
+        count: i32,
+    }
+
+    /// What the card holds of the detailed dirt.
+    struct Fine {
+        program: u32,
+        /// Each chunk's shape near and far.
+        chunks: Vec<[Piece; 2]>,
+        /// The version each chunk is from.
+        made: Vec<u64>,
+        beyond: Piece,
+        /// The order to draw corners in, and how many pieces it is long.
+        order: (u32, usize),
+        /// Tops, earth beyond, layers and stones.
+        pictures: [u32; 4],
+        /// The `Detail` these came from, and its versions.
+        id: u64,
+        version: u64,
+        earth: u64,
+    }
+
     /// The window's OpenGL context. On iOS the app owns it instead.
     #[cfg(windows)]
     struct Surface {
@@ -407,10 +549,16 @@ void main() {
         surface: Surface,
         name: String,
         terrain: Program,
+        /// Set up when detailed dirt is first drawn.
+        fine: Option<Fine>,
+        /// The card can't draw it, so don't ask again.
+        no_fine: bool,
         flat: Program,
         figure: u32,
         /// Figures already on the card. Keeping each `Arc` keeps its address.
-        figures: HashMap<*const Model, (Program, i32, Arc<Model>)>,
+        figures: HashMap<*const Model, Shape>,
+        /// The last shape of each `Figure::loose` number.
+        loose: Vec<Option<Shape>>,
         ground: u32,
         beyond: u32,
         pack: u32,
@@ -515,7 +663,8 @@ void main() {
             };
             let terrain = program(&gl, TERRAIN_VERTEX, &field(TERRAIN_FRAGMENT), &[3, 3, 2])?;
             let flat = program(&gl, FLAT_VERTEX, FLAT_FRAGMENT, &[3, 2, 4, 1])?;
-            let figure = link(&gl, FIGURE_VERTEX, FIGURE_FRAGMENT)?;
+            let vertex = FIGURE_VERTEX.replace("FOOT", &format!("{:.1}", crate::figures::FOOT));
+            let figure = link(&gl, &vertex, FIGURE_FRAGMENT)?;
             let mut t = [0u32; 6];
             glGenTextures(6, t.as_mut_ptr());
             for id in t {
@@ -538,9 +687,12 @@ void main() {
                 surface,
                 name,
                 terrain,
+                fine: None,
+                no_fine: false,
                 flat,
                 figure,
                 figures: HashMap::new(),
+                loose: Vec::new(),
                 ground,
                 beyond,
                 pack,
@@ -571,7 +723,12 @@ void main() {
             // SAFETY: the context is current on this thread, buffers outlive
             // each call, and texture sizes are checked in `upload`.
             unsafe {
-                if plan.terrain_changed || self.corners == 0 {
+                let detail = hf.detail.as_deref().filter(|_| self.prepare_fine());
+                if let Some(detail) = detail {
+                    self.load_fine(hf, detail);
+                    // The plain shape goes stale; make it again if wanted.
+                    self.corners = 0;
+                } else if plan.terrain_changed || self.corners == 0 {
                     self.load_terrain(hf);
                 }
                 upload(self.arcade, arcade, W, H);
@@ -591,16 +748,22 @@ void main() {
                 glEnable(GL_DEPTH_TEST);
                 let (f, r) = cam.basis();
                 let gl = &self.gl;
-                (gl.glUseProgram)(self.terrain.id);
-                let at = |name: &CStr| (gl.glGetUniformLocation)(self.terrain.id, name.as_ptr());
+                let fine = self.fine.as_ref().filter(|_| detail.is_some());
+                let program = fine.map_or(self.terrain.id, |f| f.program);
+                (gl.glUseProgram)(program);
+                let at = |name: &CStr| (gl.glGetUniformLocation)(program, name.as_ptr());
                 (gl.glUniform3f)(at(c"eye"), cam.x, cam.y, cam.z);
                 (gl.glUniform4f)(at(c"basis"), f.0, f.1, r.0, r.1);
                 (gl.glUniform4f)(at(c"view"), cam.focal(plan.width), cam.horizon, size[0], size[1]);
                 (gl.glUniform2f)(at(c"clip"), clip[0], clip[1]);
                 (gl.glUniform2f)(at(c"haze"), cam.fog_start, cam.far);
-                (gl.glUniform2f)(at(c"dirt"), hf.dirt, crate::modes::DIRT_HEIGHT / hf.dirt);
                 let fog = rgba(plan.fog, 1.0);
                 (gl.glUniform3f)(at(c"fog"), fog[0], fog[1], fog[2]);
+                if let Some(fine) = fine {
+                    (gl.glUniform1f)(at(c"dirt"), hf.dirt);
+                    self.draw_fine(fine, plan);
+                } else {
+                (gl.glUniform2f)(at(c"dirt"), hf.dirt, crate::modes::DIRT_HEIGHT / hf.dirt);
                 let scale = hf.hd_bg.as_ref().map_or(0, |(_, k)| *k as i32);
                 (gl.glUniform1i)(at(c"pack_scale"), scale);
                 for (unit, (name, id)) in
@@ -613,6 +776,7 @@ void main() {
                 (gl.glActiveTexture)(TEXTURE0);
                 (gl.glBindVertexArray)(self.terrain.vao);
                 glDrawArrays(GL_TRIANGLES, 0, self.corners);
+                }
 
                 // The hose lies under everyone; then the solid figures; then
                 // sprites, in order from far to near, so they only need
@@ -686,22 +850,261 @@ void main() {
             unsafe { SwapBuffers(self.surface.dc) };
         }
 
-        unsafe fn draw_figure(&mut self, figure: &Figure, plan: &Plan, clip: [f32; 2]) {
-            let key = Arc::as_ptr(&figure.model);
-            if !self.figures.contains_key(&key) {
-                let mut data = Vec::new();
-                for face in &figure.model.faces {
-                    let c = rgba(face.rgb, 1.0);
-                    for i in [0, 1, 2, 0, 2, 3] {
-                        data.extend_from_slice(&face.corners[i]);
-                        data.extend_from_slice(&[f32::from(face.dir), c[0], c[1], c[2]]);
+        /// Compiles what the detailed dirt needs, once. False where the card
+        /// can't, which leaves the plain dirt.
+        unsafe fn prepare_fine(&mut self) -> bool {
+            if self.fine.is_some() || self.no_fine {
+                return !self.no_fine;
+            }
+            let number = |v: f32| format!("{v:?}");
+            let mut fragment = FINE_FRAGMENT.to_string();
+            // Longer names first, where one holds another.
+            for (name, value) in [
+                ("MAX_SHADES", MAX_SHADES.to_string()),
+                ("MAX_GLOWS", MAX_GLOWS.to_string()),
+                ("FINE_W", number(detail::FINE_W as f32)),
+                ("FINE_H", number(detail::FINE_ROWS as f32)),
+                ("WALL_W", number(detail::WALL_W as f32)),
+                ("WALL_H", number(detail::WALL_H as f32)),
+                ("DEEP", number(detail::DEEP as f32)),
+                ("FIELD.x", number(W as f32)),
+                ("FIELD.y", number(FIELD_ROWS as f32)),
+                ("SIDE0", number(detail::SIDES[0])),
+                ("SIDE1", number(detail::SIDES[1])),
+                ("SIDE2", number(detail::SIDES[2])),
+                ("SIDE3", number(detail::SIDES[3])),
+                (" D)", format!(" {})", number(detail::D as f32))),
+                (" D;", format!(" {};", number(detail::D as f32))),
+                (" D,", format!(" {},", number(detail::D as f32))),
+            ] {
+                fragment = fragment.replace(name, &value);
+            }
+            let program = match link(&self.gl, TERRAIN_VERTEX, &fragment) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("digdug: drawing plain dirt: {e}");
+                    self.no_fine = true;
+                    return false;
+                }
+            };
+            let sizes = [3, 3, 2];
+            let mut order = 0;
+            (self.gl.glGenBuffers)(1, &mut order);
+            let empty = || {
+                let shape = buffers(&self.gl, program, &sizes);
+                (self.gl.glBindBuffer)(ELEMENT_ARRAY_BUFFER, order);
+                Piece { shape, count: 0 }
+            };
+            let number = detail::CHUNKS_X * detail::CHUNKS_Y;
+            let chunks = (0..number).map(|_| [empty(), empty()]).collect();
+            let beyond = empty();
+            (self.gl.glBindVertexArray)(0);
+            let mut pictures = [0u32; 4];
+            glGenTextures(4, pictures.as_mut_ptr());
+            for (i, id) in pictures.into_iter().enumerate() {
+                glBindTexture(GL_TEXTURE_2D, id);
+                // Sharp up close; smaller sizes far away, so it doesn't glitter.
+                let levels = [detail::LEVELS as i32, detail::LEVELS as i32, 1, 3][i];
+                let small = if levels > 1 { GL_LINEAR_MIPMAP_LINEAR } else { GL_NEAREST };
+                for (key, value) in [
+                    (GL_TEXTURE_MIN_FILTER, small as i32),
+                    (GL_TEXTURE_MAG_FILTER, GL_NEAREST as i32),
+                    (GL_TEXTURE_WRAP_S, if i == 3 { GL_REPEAT as i32 } else { CLAMP_TO_EDGE }),
+                    (GL_TEXTURE_WRAP_T, CLAMP_TO_EDGE),
+                    (TEXTURE_MAX_LEVEL, levels - 1),
+                ] {
+                    glTexParameteri(GL_TEXTURE_2D, key, value);
+                }
+            }
+            for level in 0..3 {
+                upload_level(pictures[3], level, detail::wall_pattern(level), detail::WALL_W >> level, detail::WALL_H >> level);
+            }
+            self.fine = Some(Fine { program, chunks, made: vec![0; number], beyond, order: (order, 0), pictures, id: 0, version: 0, earth: 0 });
+            true
+        }
+
+        /// Sends the card whatever changed in the detailed dirt.
+        unsafe fn load_fine(&mut self, hf: &Heightfield, from: &Detail) {
+            let Some(mut fine) = self.fine.take() else { return };
+            if fine.id != from.id {
+                (fine.id, fine.version, fine.earth) = (from.id, 0, 0);
+                fine.made.fill(0);
+            }
+            let (fw, rows) = (detail::FINE_W, detail::FINE_ROWS);
+            if fine.earth != from.earth_version {
+                fine.earth = from.earth_version;
+                for level in 0..detail::LEVELS {
+                    upload_level(fine.pictures[0], level, &from.ground[level], fw >> level, rows >> level);
+                    upload_level(fine.pictures[1], level, &from.plain[level], fw >> level, rows >> level);
+                }
+                upload(fine.pictures[2], &from.layer, W, FIELD_ROWS);
+                self.fill_piece(&mut fine.beyond, &mut fine.order, &terrain_mesh::build_beyond(hf));
+            } else if fine.version != from.version {
+                glBindTexture(GL_TEXTURE_2D, fine.pictures[0]);
+                // Neighbouring rows of blocks go together.
+                let stale = |r: usize| from.rows[r] > fine.version;
+                let mut row = 0;
+                while row < from.rows.len() {
+                    let first = row;
+                    while row < from.rows.len() && stale(row) {
+                        row += 1;
+                    }
+                    if row > first {
+                        for level in 0..detail::LEVELS {
+                            let (w, y, h) = (fw >> level, (first * detail::SIDE) >> level, ((row - first) * detail::SIDE) >> level);
+                            let part = &from.ground[level][y * w..(y + h) * w];
+                            let (level, y, w, h) = (level as i32, y as i32, w as i32, h as i32);
+                            glTexSubImage2D(GL_TEXTURE_2D, level, 0, y, w, h, BGRA, GL_UNSIGNED_BYTE, part.as_ptr().cast());
+                        }
+                    }
+                    row += 1;
+                }
+            }
+            fine.version = from.version;
+            let stale: Vec<usize> = (0..from.chunks.len()).filter(|c| fine.made[*c] != from.chunks[*c]).collect();
+            let build = |c: &usize| (*c, [false, true].map(|far| terrain_mesh::build_fine(from, hf, *c, far)));
+            let made: Vec<(usize, [Vec<f32>; 2])> = if stale.len() < 4 {
+                stale.iter().map(build).collect()
+            } else {
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
+                std::thread::scope(|scope| {
+                    let share = stale.len().div_ceil(threads);
+                    let jobs: Vec<_> =
+                        stale.chunks(share).map(|part| scope.spawn(move || part.iter().map(build).collect::<Vec<_>>())).collect();
+                    jobs.into_iter().flat_map(|j| j.join().expect("shaping dirt")).collect()
+                })
+            };
+            for (c, meshes) in made {
+                fine.made[c] = from.chunks[c];
+                for (piece, mesh) in fine.chunks[c].iter_mut().zip(meshes) {
+                    self.fill_piece(piece, &mut fine.order, &mesh);
+                }
+            }
+            self.fine = Some(fine);
+        }
+
+        unsafe fn fill_piece(&self, piece: &mut Piece, order: &mut (u32, usize), mesh: &[f32]) {
+            let pieces = mesh.len() / terrain_mesh::FLOATS / 4;
+            piece.count = pieces as i32 * 6;
+            self.fill_buffer(&piece.shape, mesh);
+            if pieces > order.1 {
+                order.1 = pieces.next_power_of_two();
+                let list: Vec<u32> = (0..order.1 as u32).flat_map(|q| [0, 1, 2, 2, 1, 3].map(|i| q * 4 + i)).collect();
+                // Not bound to any shape's own state, only refilled.
+                (self.gl.glBindVertexArray)(0);
+                (self.gl.glBindBuffer)(ARRAY_BUFFER, order.0);
+                let bytes = std::mem::size_of_val(&list[..]) as isize;
+                (self.gl.glBufferData)(ARRAY_BUFFER, bytes, list.as_ptr().cast(), STREAM_DRAW);
+            }
+        }
+
+        /// Draws the detailed dirt; its program is in use, with the camera set.
+        unsafe fn draw_fine(&self, fine: &Fine, plan: &Plan) {
+            let gl = &self.gl;
+            let at = |name: &CStr| (gl.glGetUniformLocation)(fine.program, name.as_ptr());
+            for (unit, name) in [c"fine", c"plain", c"layer", c"stones"].into_iter().enumerate() {
+                (gl.glActiveTexture)(TEXTURE0 + unit as u32);
+                glBindTexture(GL_TEXTURE_2D, fine.pictures[unit]);
+                (gl.glUniform1i)(at(name), unit as i32);
+            }
+            (gl.glActiveTexture)(TEXTURE0);
+            let Lights { ambient, shades, glows } = &plan.lights;
+            (gl.glUniform1f)(at(c"ambient"), *ambient);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for g in glows.iter().take(MAX_GLOWS) {
+                a.extend_from_slice(&[g.at[0], g.at[1], g.at[2], g.radius]);
+                b.extend_from_slice(&[g.rgb[0], g.rgb[1], g.rgb[2], g.over]);
+            }
+            let count = a.len() as i32 / 4;
+            (gl.glUniform1i)(at(c"glows"), count);
+            if count > 0 {
+                (gl.glUniform4fv)(at(c"glow_at"), count, a.as_ptr());
+                (gl.glUniform4fv)(at(c"glow_rgb"), count, b.as_ptr());
+            }
+            // Only chunks that can be seen, the nearest first, so that what
+            // they hide needn't be painted.
+            let cam = &plan.cam;
+            let (f, r) = cam.basis();
+            let wide = (cam.fov / 2.0).tan();
+            let side = detail::CHUNK as f32;
+            let mut order: Vec<(f32, usize)> = Vec::new();
+            for c in 0..fine.chunks.len() {
+                let (x, y) = ((c % detail::CHUNKS_X) as f32 * side, (c / detail::CHUNKS_X) as f32 * side);
+                let corners = [(x, y), (x + side, y), (x, y + side), (x + side, y + side)].map(|(x, y)| {
+                    let (dx, dy) = (x - cam.x, y - cam.y);
+                    (dx * f.0 + dy * f.1, dx * r.0 + dy * r.1)
+                });
+                let near = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                let hidden = corners.iter().all(|c| c.0 < 0.0)
+                    || near > cam.far
+                    || corners.iter().all(|c| c.1 > c.0 * wide + 1.0)
+                    || corners.iter().all(|c| -c.1 > c.0 * wide + 1.0);
+                if !hidden {
+                    order.push((near, c));
+                }
+            }
+            order.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (count, shade_at, shade_throw) = (at(c"shades"), at(c"shade_at"), at(c"shade_throw"));
+            let mut last: Vec<f32> = Vec::new();
+            // Each chunk is told only of the shadows that touch it.
+            let mut tell = |[x0, y0, x1, y1]: [f32; 4]| {
+                (a.clear(), b.clear());
+                for s in shades.iter().take(MAX_SHADES) {
+                    let (ex, ey) = (s.at[0] + s.throw[0], s.at[1] + s.throw[1]);
+                    let clear = s.at[0].max(ex) + s.radius < x0
+                        || s.at[0].min(ex) - s.radius > x1
+                        || s.at[1].max(ey) + s.radius < y0
+                        || s.at[1].min(ey) - s.radius > y1;
+                    if !clear {
+                        a.extend_from_slice(&[s.at[0], s.at[1], s.at[2], s.radius]);
+                        b.extend_from_slice(&[s.throw[0], s.throw[1], s.strength, 0.0]);
                     }
                 }
-                let shape = buffers(&self.gl, self.figure, &[3, 1, 3]);
-                self.fill_buffer(&shape, &data);
-                self.figures.insert(key, (shape, (data.len() / 7) as i32, figure.model.clone()));
+                if a != last {
+                    let n = a.len() as i32 / 4;
+                    (gl.glUniform1i)(count, n);
+                    if n > 0 {
+                        (gl.glUniform4fv)(shade_at, n, a.as_ptr());
+                        (gl.glUniform4fv)(shade_throw, n, b.as_ptr());
+                    }
+                    last.clone_from(&a);
+                }
+            };
+            (gl.glUniform1i)(count, 0);
+            let draw = |piece: &Piece| {
+                (gl.glBindVertexArray)(piece.shape.vao);
+                glDrawElements(GL_TRIANGLES, piece.count, GL_UNSIGNED_INT, std::ptr::null());
+            };
+            // Bumps smaller than a pixel or so are left out.
+            let far = cam.focal(plan.width) / detail::D as f32 / 1.6;
+            for (near, c) in order {
+                let (x, y) = ((c % detail::CHUNKS_X) as f32 * side, (c / detail::CHUNKS_X) as f32 * side);
+                tell([x, y, x + side, y + side]);
+                draw(&fine.chunks[c][usize::from(near > far)]);
             }
-            let (shape, corners, _) = &self.figures[&key];
+            tell([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]);
+            draw(&fine.beyond);
+        }
+
+        unsafe fn draw_figure(&mut self, figure: &Figure, plan: &Plan, clip: [f32; 2]) {
+            let key = Arc::as_ptr(&figure.model);
+            let shape = if let Some(number) = figure.loose.map(usize::from) {
+                while self.loose.len() <= number {
+                    self.loose.push(None);
+                }
+                if self.loose[number].as_ref().map(|s| Arc::as_ptr(&s.model)) != Some(key) {
+                    let old = self.loose[number].take().map(|s| s.buffers);
+                    self.loose[number] = Some(self.make_shape(old, &figure.model));
+                }
+                self.loose[number].as_ref()
+            } else {
+                if !self.figures.contains_key(&key) {
+                    let shape = self.make_shape(None, &figure.model);
+                    self.figures.insert(key, shape);
+                }
+                self.figures.get(&key)
+            };
+            let Some(shape) = shape.filter(|s| s.starts[6] > 0) else { return };
             let gl = &self.gl;
             (gl.glUseProgram)(self.figure);
             let at = |name: &CStr| (gl.glGetUniformLocation)(self.figure, name.as_ptr());
@@ -723,10 +1126,46 @@ void main() {
             (gl.glUniform4f)(at(c"view"), plan.cam.focal(plan.width), plan.cam.horizon, w, h);
             (gl.glUniform2f)(at(c"clip"), clip[0], clip[1]);
             (gl.glUniform1f)(at(c"lead"), figure.lead);
+            (gl.glUniform1f)(at(c"foot"), figure.foot);
+            (gl.glUniform3f)(at(c"tint"), figure.tint[0], figure.tint[1], figure.tint[2]);
+            (gl.glUniform2f)(at(c"haze"), plan.cam.fog_start, plan.cam.far);
             let fog = rgba(plan.fog, figure.fog);
             (gl.glUniform4f)(at(c"fog"), fog[0], fog[1], fog[2], fog[3]);
-            (gl.glBindVertexArray)(shape.vao);
-            glDrawArrays(GL_TRIANGLES, 0, *corners);
+            (gl.glBindVertexArray)(shape.buffers.vao);
+            // Faces that all look away from the eye needn't be sent.
+            let eye = [plan.cam.x, plan.cam.y, plan.cam.z];
+            for dir in 0..6 {
+                let axis = figure.axes[dir / 2];
+                let along: f32 = (0..3).map(|k| (eye[k] - figure.at[k]) * axis[k]).sum();
+                let along = along / axis.iter().map(|v| v * v).sum::<f32>().max(1e-9);
+                let seen = if dir % 2 == 0 { along > shape.edges[dir] } else { along < shape.edges[dir] };
+                let (start, end) = (shape.starts[dir], shape.starts[dir + 1]);
+                if seen && end > start {
+                    glDrawArrays(GL_TRIANGLES, start, end - start);
+                }
+            }
+        }
+
+        /// Sends a figure to the card, into old buffers if there are some.
+        unsafe fn make_shape(&self, old: Option<Program>, model: &Arc<Model>) -> Shape {
+            let mut data = Vec::with_capacity(model.faces.len() * 42);
+            let (mut starts, mut edges) = ([0; 7], [0.0; 6]);
+            for dir in 0..6 {
+                let mut edge = if dir % 2 == 0 { f32::INFINITY } else { f32::NEG_INFINITY };
+                for face in model.faces.iter().filter(|f| usize::from(f.dir) == dir) {
+                    let at = face.corners[0][dir / 2];
+                    edge = if dir % 2 == 0 { edge.min(at) } else { edge.max(at) };
+                    let c = rgba(face.rgb, 1.0);
+                    for i in [0, 1, 2, 0, 2, 3] {
+                        data.extend_from_slice(&face.corners[i]);
+                        data.extend_from_slice(&[f32::from(face.dir), c[0], c[1], c[2]]);
+                    }
+                }
+                (starts[dir + 1], edges[dir]) = ((data.len() / 7) as i32, edge);
+            }
+            let buffers = old.unwrap_or_else(|| buffers(&self.gl, self.figure, &[3, 1, 3]));
+            self.fill_buffer(&buffers, &data);
+            Shape { buffers, starts, edges, model: model.clone() }
         }
 
         unsafe fn load_terrain(&mut self, hf: &Heightfield) {
@@ -844,10 +1283,15 @@ void main() {
 
     /// Replaces a texture's picture (0xAARRGGBB pixels).
     unsafe fn upload(texture: u32, pixels: &[u32], w: usize, h: usize) {
+        upload_level(texture, 0, pixels, w, h);
+    }
+
+    /// The same for one of its smaller sizes.
+    unsafe fn upload_level(texture: u32, level: usize, pixels: &[u32], w: usize, h: usize) {
         assert!(pixels.len() >= w * h);
         glBindTexture(GL_TEXTURE_2D, texture);
-        let (w, h) = (w as i32, h as i32);
-        glTexImage2D(GL_TEXTURE_2D, 0, STORED, w, h, 0, BGRA, GL_UNSIGNED_BYTE, pixels.as_ptr().cast());
+        let (level, w, h) = (level as i32, w as i32, h as i32);
+        glTexImage2D(GL_TEXTURE_2D, level, STORED, w, h, 0, BGRA, GL_UNSIGNED_BYTE, pixels.as_ptr().cast());
     }
 
     /// Compiles a program and describes its corners: `sizes` lists how many

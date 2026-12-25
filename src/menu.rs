@@ -64,6 +64,7 @@ pub enum Item {
     Camera,
     Zoom,
     Figures,
+    Detail,
     Map,
     FullScreen,
     FrameRate,
@@ -113,7 +114,7 @@ impl Page {
                 Open(Page::Game),
                 Open(Page::Controls),
             ],
-            Self::Picture if touch => &[View, Camera, Zoom, Figures, Map, ShowFps, Back],
+            Self::Picture if touch => &[View, Camera, Zoom, Figures, Detail, Map, ShowFps, Back],
             Self::Main => &[
                 Resume,
                 NewGame(1),
@@ -125,7 +126,7 @@ impl Page {
                 Open(Page::Controls),
                 Quit,
             ],
-            Self::Picture => &[View, Camera, Zoom, Figures, Map, FullScreen, FrameRate, ShowFps, Back],
+            Self::Picture => &[View, Camera, Zoom, Figures, Detail, Map, FullScreen, FrameRate, ShowFps, Back],
             Self::Game => &[Lives, Difficulty, Back],
             Self::Controls => &[TurnControls, DeadZone, Back],
         }
@@ -170,6 +171,7 @@ impl Item {
             Self::Camera => "VOXEL CAMERA",
             Self::Zoom => "ZOOM OUT",
             Self::Figures => "CHARACTERS",
+            Self::Detail => "DIRT AND ROCKS",
             Self::Map => "SMALL MAP",
             Self::FullScreen => "FULL SCREEN",
             Self::FrameRate => "FRAME RATE LIMIT",
@@ -192,6 +194,7 @@ impl Item {
             Self::Camera => if s.camera == VoxelCamera::Follow { "FOLLOW" } else { "WHOLE FIELD" }.into(),
             Self::Zoom => s.zoom().map_or("-".into(), |z| format!("{:.0}%", z * 100.0)),
             Self::Figures => if s.figures { "3D" } else { "FLAT" }.into(),
+            Self::Detail => if s.detail { "DETAILED" } else { "PLAIN" }.into(),
             Self::Map => on(s.map),
             Self::FullScreen => on(s.fullscreen),
             Self::FrameRate if s.fps == 0 => "NONE".into(),
@@ -225,6 +228,7 @@ impl Item {
                 *zoom = ((*zoom * 10.0).round() / 10.0 + by as f32 * 0.1).clamp(Zoom::MIN, Zoom::MAX);
             }
             Self::Figures => s.figures = !s.figures,
+            Self::Detail => s.detail = !s.detail,
             Self::Map => s.map = !s.map,
             Self::FullScreen => s.fullscreen = !s.fullscreen,
             Self::FrameRate => {

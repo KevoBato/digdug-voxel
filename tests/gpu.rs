@@ -45,22 +45,27 @@ fn graphics_card_pictures_match_the_processor() {
             (ViewMode::Voxel, VoxelCamera::Follow),
             (ViewMode::ThirdPerson, VoxelCamera::Overview),
         ] {
-            let mut r = ModeRenderer::new(mode);
-            r.voxel_camera = camera;
-            r.set_output_size(w, h);
-            r.render(&scene, &arcade[..], &mut expected);
-            let mut r = ModeRenderer::new(mode);
-            r.voxel_camera = camera;
-            r.set_output_size(w, h);
-            let (terrain, plan) = r.plan_for_gpu(&scene, None, 1.0, 1.0 / 60.0);
-            gpu.draw_3d(terrain, &plan, &arcade[..]);
-            let drawn = gpu.read_back(w, h);
-            gpu.present();
-            window.update();
-            let far = |a: u32, b: u32| [16, 8, 0].iter().any(|s| ((a >> s) & 255).abs_diff((b >> s) & 255) > 24);
-            let different = expected.iter().zip(&drawn).filter(|(a, b)| far(**a, **b)).count();
-            // Speckles and edges land up to a pixel apart; anything more is wrong.
-            assert!(different * 100 < w * h * 8, "frame {f} {mode:?} {camera:?}: {different} pixels differ");
+            for detailed in [false, true] {
+                let mut r = ModeRenderer::new(mode);
+                r.voxel_camera = camera;
+                r.detailed = detailed;
+                r.set_output_size(w, h);
+                r.render(&scene, &arcade[..], &mut expected);
+                let mut r = ModeRenderer::new(mode);
+                r.voxel_camera = camera;
+                r.detailed = detailed;
+                r.set_output_size(w, h);
+                let (terrain, plan) = r.plan_for_gpu(&scene, None, 1.0, 1.0 / 60.0);
+                gpu.draw_3d(terrain, &plan, &arcade[..]);
+                let drawn = gpu.read_back(w, h);
+                gpu.present();
+                window.update();
+                let far = |a: u32, b: u32| [16, 8, 0].iter().any(|s| ((a >> s) & 255).abs_diff((b >> s) & 255) > 24);
+                let different = expected.iter().zip(&drawn).filter(|(a, b)| far(**a, **b)).count();
+                // The card leaves out far-off bumps, which the processor keeps.
+                // Speckles and edges land up to a pixel apart; anything more is wrong.
+                assert!(different * 100 < w * h * if detailed { 14 } else { 8 }, "frame {f} {mode:?} {camera:?} {detailed}: {different} pixels differ");
+            }
         }
     }
 }
