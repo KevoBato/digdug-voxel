@@ -4,6 +4,7 @@
 //! the voxel figures, a made-up field and the program's built-in letters.
 use crate::menu;
 use crate::modes::{paint_overlays, ModeRenderer, Motion, Overlay, ViewMode, VoxelCamera};
+use crate::png::{decode, Image};
 use crate::scene::{synthetic_scene, Cell, Scene, SpriteImage, H, PLAYER_SPRITE, W};
 use crate::video::glyph_5x7;
 
@@ -26,6 +27,10 @@ const LINES: [(&str, i32); 2] = [("CHOOSE DIGDUG.ZIP", 576), ("QUIT", 618)];
 /// Lines of message there is room for.
 const MESSAGE_LINES: usize = 4;
 
+/// The logo without its characters, who are running about below it.
+const LOGO: &[u8] = include_bytes!("logo.png");
+const LOGO_TOP: usize = 8;
+
 /// How far the characters run each way, in arcade pixels.
 const RUN: u32 = 56;
 const TUNNEL_Y: i32 = 122;
@@ -47,6 +52,7 @@ pub struct SetupScreen {
     renderer: ModeRenderer,
     /// Stands in for the arcade picture, which there isn't one of.
     blank: Vec<u32>,
+    logo: Option<Image>,
 }
 
 impl Default for SetupScreen {
@@ -78,6 +84,7 @@ impl SetupScreen {
             scene,
             renderer,
             blank: vec![0; W * H],
+            logo: decode(LOGO).ok().filter(|l| l.w <= WIDTH && l.h + LOGO_TOP <= HEIGHT),
         };
         screen.pose();
         screen
@@ -131,7 +138,7 @@ impl SetupScreen {
             sprite(PLAYER_SPRITE, 0x06, x, TUNNEL_Y, WHITE),
             sprite(50, 0x20 + step, x - 32, TUNNEL_Y, RED),
             sprite(51, 0x24 + step, x - 56, TUNNEL_Y, RED),
-            sprite(30, 0x1E, 152, 96, 0x974700),
+            sprite(30, 0x1E, 192, 100, 0x974700),
         ];
         let swing = if right { -SWING } else { SWING };
         self.renderer.orbit_yaw += (swing - self.renderer.orbit_yaw) * 0.04;
@@ -144,6 +151,9 @@ impl SetupScreen {
         self.ticks = self.ticks.wrapping_add(1);
         self.pose();
         self.renderer.render_between(&self.scene, Some(&before), 1.0, 1.0 / 60.0, &self.blank, out);
+        if let Some(logo) = &self.logo {
+            stamp(logo, (WIDTH - logo.w) / 2, LOGO_TOP, out);
+        }
         paint_overlays(&self.overlays(pad), out, WIDTH, HEIGHT, &[]);
     }
 
@@ -151,11 +161,6 @@ impl SetupScreen {
         let mut out = Vec::new();
         let (left, top, w, h) = PANEL;
         let middle = |t: &str, k: i32| (WIDTH as i32 - t.chars().count() as i32 * 8 * k) / 2;
-        let title = "DIG DUG";
-        let x = middle(title, 9);
-        text(&mut out, title, x + 6, 42, 9, 0);
-        text(&mut out, title, x, 36, 9, RED);
-
         out.push(Overlay::Fill { x: left - 3, y: top - 3, w: w + 6, h: h + 6, rgb: BLUE });
         out.push(Overlay::Fill { x: left, y: top, w, h, rgb: 0x080810 });
         text(&mut out, &self.heading, middle(&self.heading, K), top + 18, K, YELLOW);
@@ -172,6 +177,18 @@ impl SetupScreen {
         let help = if pad.is_some() { "D-PAD  A CHOOSE" } else { "CLICK, OR ARROWS AND ENTER" };
         text(&mut out, help, middle(help, 2), top + h - 28, 2, GREY);
         out
+    }
+}
+
+/// Lays a picture over `out`, which is `WIDTH` across, by its transparency.
+fn stamp(image: &Image, left: usize, top: usize, out: &mut [u32]) {
+    for (y, row) in image.px.chunks_exact(image.w).enumerate() {
+        let start = (top + y) * WIDTH + left;
+        for (under, p) in out[start..start + image.w].iter_mut().zip(row) {
+            let a = p >> 24;
+            let mix = |shift: u32| ((p >> shift & 255) * a + (*under >> shift & 255) * (255 - a) + 127) / 255;
+            *under = mix(16) << 16 | mix(8) << 8 | mix(0);
+        }
     }
 }
 
@@ -250,6 +267,16 @@ mod tests {
         }
         assert!(a.contains(&RED) && a.contains(&YELLOW));
         assert_ne!(a[..WIDTH * 380], b[..WIDTH * 380]);
+    }
+
+    #[test]
+    fn the_logo_fits_above_the_panel() {
+        let logo = SetupScreen::new().logo.expect("logo.png can be read");
+        assert!(LOGO_TOP + logo.h < PANEL.1 as usize && logo.w < WIDTH);
+        let mut out = vec![0x204060; WIDTH * HEIGHT];
+        stamp(&logo, 0, 0, &mut out);
+        assert_eq!(out[logo.w], 0x204060);
+        assert!(out.contains(&0x204060) && out.iter().any(|p| *p != 0x204060));
     }
 
     #[test]
