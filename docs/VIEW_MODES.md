@@ -72,8 +72,15 @@ arcade joystick.
   ("voxel space") renderer: each arcade pixel of the field is a column, tall
   for dirt, flat for tunnels, raised for sprites. First-person draws enemies
   as upright cut-outs with depth testing.
-- Everything runs on the CPU into the existing minifb window, which stretches
-  the 16:9 picture to fill the window or screen.
+- Everything runs on the CPU, split across cores, into the existing minifb
+  window. The 3D views draw at the window's own size up to 1920x1080 (larger
+  windows are stretched), with the score and lives copied from the arcade
+  HUD into the corners.
+- In first-person the strip Dig Dug is about to dig is lowered to knee height
+  and lightened, so a dirt wall never fills the screen while digging. The
+  arcade's flat hose sprite is hidden there; the pump line replaces it.
+- In the voxel view the dirt is lower and Pookas, Fygars and Dig Dug stand up
+  as cut-out figures; rocks stay as raised blocks.
 
 ## Not tested yet
 

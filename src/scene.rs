@@ -19,6 +19,9 @@ pub const FIELD_ROWS: usize = FIELD_BOTTOM - FIELD_TOP;
 
 /// Hardware sprite slot holding Dig Dug's body (shadow position $98A2/$98A3).
 pub const PLAYER_SPRITE: usize = 17;
+/// Sprite slots used for rocks and for Pookas/Fygars (seen in real-ROM runs).
+pub const ROCK_SLOTS: std::ops::RangeInclusive<usize> = 30..=37;
+pub const ENEMY_SLOTS: std::ops::RangeInclusive<usize> = 50..=57;
 
 /// Foreground tile codes inside the dirt rows.
 pub const TILE_SOLID_DIRT: u8 = 0x7F;
@@ -52,6 +55,38 @@ pub struct SpriteImage {
 }
 
 impl SpriteImage {
+    /// Cuts away fully transparent rows and columns, so a 32x32 sprite whose
+    /// art sits in one corner stands where its art is.
+    pub fn trimmed(self) -> Self {
+        let (mut x0, mut y0, mut x1, mut y1) = (self.w, self.h, 0, 0);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                if self.pixels[y * self.w + x] != 0 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return self;
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in y0..y1 {
+            pixels.extend_from_slice(&self.pixels[y * self.w + x0..y * self.w + x1]);
+        }
+        Self {
+            slot: self.slot,
+            x: self.x + x0 as i32,
+            y: self.y + y0 as i32,
+            w,
+            h,
+            pixels,
+        }
+    }
+
     pub fn center(&self) -> (f32, f32) {
         (
             self.x as f32 + self.w as f32 / 2.0,
@@ -286,7 +321,7 @@ impl Scene {
                 }
             }
             if any {
-                self.sprites.push(img);
+                self.sprites.push(img.trimmed());
             }
         }
     }
@@ -516,6 +551,24 @@ mod tests {
         let min_x = subs.iter().map(|s| s.0).min().unwrap();
         let max_y = subs.iter().map(|s| s.1 + 16).max().unwrap();
         assert_eq!((min_x, max_y), (10, 52));
+    }
+
+    #[test]
+    fn trimming_keeps_only_the_drawn_part_of_a_sprite() {
+        let mut pixels = vec![0u32; 32 * 32];
+        pixels[20 * 32 + 5] = 1;
+        pixels[25 * 32 + 9] = 1;
+        let img = SpriteImage {
+            slot: 3,
+            x: 100,
+            y: 50,
+            w: 32,
+            h: 32,
+            pixels,
+        }
+        .trimmed();
+        assert_eq!((img.x, img.y, img.w, img.h), (105, 70, 5, 6));
+        assert_eq!(img.pixels[0], 1);
     }
 
     #[test]
