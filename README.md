@@ -214,7 +214,8 @@ recording, reports actual gameplay coverage, and explains the measured route dri
 ## Linux
 
 `digdug-linux-x86_64.AppImage` on the Releases page is for 64-bit Intel and AMD computers with X11 or Wayland
-(through Xwayland). Make it executable and run it:
+(through Xwayland). It needs glibc 2.35 or later, which Ubuntu 22.04, Debian 12 and current Fedora, Arch and
+openSUSE have; Debian 11, Rocky Linux 9 and Alpine are not supported. Make it executable and run it:
 
 ```sh
 chmod +x digdug-linux-x86_64.AppImage
