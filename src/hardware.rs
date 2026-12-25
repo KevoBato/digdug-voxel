@@ -1,3 +1,4 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use crate::decomp::{
@@ -338,7 +339,13 @@ pub struct DigDugMachine {
 
 impl DigDugMachine {
     pub fn new(roms: DigDugRoms) -> Self {
+        Self::with_high_scores(roms, [0; 64])
+    }
+
+    /// Starts the cabinet with what its high-score chip held when last off.
+    pub fn with_high_scores(roms: DigDugRoms, chip: [u8; 64]) -> Self {
         let mut machine = Self::new_unbooted(roms);
+        machine.bus.earom = chip;
         machine.fast_forward_boot();
         machine
     }
@@ -514,6 +521,35 @@ impl DigDugMachine {
         }
     }
 
+    /// Runs a frame as `run_frame` does. If the game reaches code that was
+    /// never translated, which would close the program, the cabinet restarts
+    /// instead, keeping its high scores, and a report for finding the fault
+    /// is returned.
+    pub fn run_frame_or_restart(&mut self) -> Option<String> {
+        let why = catch_unwind(AssertUnwindSafe(|| self.run_frame())).err()?;
+        let why = match (why.downcast_ref::<String>(), why.downcast_ref::<&str>()) {
+            (Some(text), _) => text.as_str(),
+            (_, Some(text)) => text,
+            _ => "unknown",
+        };
+        let mut report = format!(
+            "Dig Dug Voxel {} restarted itself: {why}\nframe {}, buttons {:02X}, last routine {}\n",
+            env!("CARGO_PKG_VERSION"), self.frame_count, self.bus.buttons, self.decomp.last_hooked_name,
+        );
+        for c in &self.cpus {
+            report += &format!(
+                "cpu{} pc {:04X} sp {:04X} af {:04X} bc {:04X} de {:04X} hl {:04X} ix {:04X} iy {:04X}\n",
+                c.cpu_id, c.pc, c.sp, c.af(), c.bc(), c.de(), c.hl(), c.ix, c.iy,
+            );
+        }
+        for (i, row) in self.bus.shared_ram.chunks(32).enumerate() {
+            let bytes: String = row.iter().map(|b| format!("{b:02X}")).collect();
+            report += &format!("{:04X} {bytes}\n", 0x8000 + i * 32);
+        }
+        self.warm_reset();
+        Some(report)
+    }
+
     pub fn snapshot(&self) -> GameStateSnapshot {
         GameStateSnapshot::from_shared_ram(&self.bus.shared_ram, self.bus.namco_credit)
     }
@@ -663,6 +699,43 @@ mod tests {
         machine.cpus[0].push(&mut machine.bus, 0x0238);
         machine.cpus[0].pc = 0x005A;
         machine
+    }
+
+    #[test]
+    fn untranslated_code_restarts_the_cabinet_and_keeps_its_scores_and_switches() {
+        let mut machine = isolated_cpu0();
+        assert_eq!(machine.run_frame_or_restart(), None);
+        machine.bus.earom[..3].copy_from_slice(&[0x00, 0x50, 0x02]);
+        machine.bus.dip_switches = [0xA1, 0x24];
+        let chip = machine.bus.earom;
+        for (cpu, pc) in [(0, 0x3FFF), (1, 0x1FFF), (2, 0x0FFF)] {
+            machine.bus.sub_cpu_reset = false;
+            machine.cpus[cpu].halted = false;
+            machine.cpus[cpu].iff1 = false;
+            machine.cpus[cpu].pc = pc;
+            if cpu == 0 {
+                machine.cpu0_pacer.reset();
+            }
+            let report = machine.run_frame_or_restart().expect("a report");
+            assert!(report.contains(&format!("cpu{cpu} ${pc:04X}")), "{}", &report[..200]);
+            assert_eq!(report.lines().count(), 2 + 3 + 256);
+            assert_eq!((machine.bus.earom, machine.bus.dip_switches), (chip, [0xA1, 0x24]));
+        }
+        assert_eq!(machine.run_frame_or_restart(), None);
+    }
+
+    #[test]
+    #[ignore = "requires user-supplied Dig Dug Rev 2 ROMs; run with --include-ignored"]
+    fn a_saved_high_score_is_on_the_table_after_starting_again() {
+        let roms = DigDugRoms::load_from_extracted_dir(Path::new("roms/extracted")).unwrap();
+        let mut chip = DigDugMachine::new(roms.clone()).bus.earom;
+        assert_ne!(chip, [0; 64], "the first start fills in the game's own table");
+        // The best score is last: 123,450 points.
+        chip[12..15].copy_from_slice(&[0x12, 0x34, 0x50]);
+        let machine = DigDugMachine::with_high_scores(roms, chip);
+        assert_eq!(machine.bus.earom, chip);
+        assert_eq!(machine.bus.shared_ram[0x9AC..0x9AF], [0x12, 0x34, 0x50]);
+        assert_eq!(machine.snapshot().high_score, 123_450);
     }
 
     #[test]

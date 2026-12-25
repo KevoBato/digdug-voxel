@@ -8,6 +8,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod hd;
 pub mod hd3d;
+pub mod high_scores;
 #[cfg(target_os = "ios")]
 pub mod ios;
 pub mod menu;

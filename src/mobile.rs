@@ -10,6 +10,7 @@ use crate::frame_clock::{FpsMeter, MAX_CATCH_UP, TICK_HZ};
 use crate::gpu::Gpu;
 use crate::hardware::{DigDugMachine, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
 use crate::hd3d::{refresh_scene, Hd3d};
+use crate::high_scores::{self, HighScores};
 use crate::menu::{self, Action, Menu, Presses, Starter};
 use crate::modes::{counter_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode, VoxelCamera};
 use crate::pad::{self, PadState};
@@ -66,6 +67,7 @@ pub struct Game {
     settings: Settings,
     saved: Settings,
     settings_file: PathBuf,
+    high_scores: HighScores,
     menu: Menu,
     presses: Presses,
     starter: Option<Starter>,
@@ -85,10 +87,11 @@ pub struct Game {
 }
 
 impl Game {
-    /// Settings are kept in `folder`, where a `texture_pack` folder is also
+    /// Settings and high scores are kept in `folder`, where a `texture_pack` folder is also
     /// used if there is one.
     pub fn new(roms: DigDugRoms, folder: &Path) -> Self {
-        let mut machine = DigDugMachine::new(roms);
+        let high_scores = HighScores::open(&folder.join(high_scores::FILE));
+        let mut machine = DigDugMachine::with_high_scores(roms, high_scores.chip());
         let settings_file = folder.join(settings::FILE);
         let settings = Settings::load(&settings_file);
         set_switches(&mut machine, &settings, false);
@@ -114,6 +117,7 @@ impl Game {
             saved: settings.clone(),
             settings,
             settings_file,
+            high_scores,
             menu: Menu::for_touch(),
             presses: Presses::default(),
             starter: None,
@@ -310,7 +314,11 @@ impl Game {
                     None => self.starter = None,
                 }
             }
-            self.machine.run_frame();
+            if let Some(report) = self.machine.run_frame_or_restart() {
+                let _ = std::fs::write(self.settings_file.with_file_name("crash.txt"), report);
+                self.starter = None;
+            }
+            self.high_scores.keep(&self.machine.bus.earom);
             let bus = &self.machine.bus;
             self.audio.push_frame(&bus.sound_regs_tick0, &bus.sound_regs, &bus.roms.sound_wavetable);
             // The scene also says which way Dig Dug faces.
@@ -377,6 +385,35 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_scores_are_kept_and_untranslated_code_leaves_a_report() {
+        let folder = std::env::temp_dir().join(format!("digdug-game-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut roms = crate::test_support::roms(&[]);
+        roms.gfx4_playfield = vec![0; 0x1000];
+        roms.chars_decoded = vec![[[0; 8]; 8]; 128];
+        roms.bgtiles_decoded = vec![[[0; 8]; 8]; 256];
+        roms.sprites_decoded = vec![[[0; 16]; 16]; 1024];
+        let mut game = Game::new(roms, &folder);
+        let play = |game: &mut Game| game.update(&Input::default(), 1.0 / 60.0, (640, 480));
+
+        game.machine.bus.earom[..3].copy_from_slice(&[0x12, 0x34, 0x50]);
+        let chip = game.machine.bus.earom;
+        play(&mut game);
+        assert!(!folder.join("crash.txt").exists());
+        assert_eq!(HighScores::open(&folder.join(high_scores::FILE)).chip(), chip);
+
+        game.machine.cpus[2].pc = 0x0FFF;
+        game.machine.cpus[2].halted = false;
+        game.machine.bus.sub_cpu_reset = false;
+        play(&mut game);
+        let report = std::fs::read_to_string(folder.join("crash.txt")).unwrap();
+        assert!(report.contains("cpu2 $0FFF"));
+        assert_eq!(game.machine.bus.earom, chip);
+        play(&mut game);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_60_hz_screen_runs_one_tick_every_refresh() {

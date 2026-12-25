@@ -13,6 +13,7 @@ use digdug_re::hardware::{
     INPUT_START2, INPUT_UP,
 };
 use digdug_re::hd3d::{refresh_scene, Hd3d};
+use digdug_re::high_scores::{self, HighScores};
 use digdug_re::menu::{self, Action, Menu, Presses, Starter};
 use digdug_re::modes::{
     counter_overlays, draw_counter, paint_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode,
@@ -28,6 +29,9 @@ use digdug_re::video::{
     ARCADE_WINDOW_WIDTH, TELEMETRY_WINDOW_WIDTH, WINDOW_HEIGHT,
 };
 use minifb::{Key, KeyRepeat, Window, WindowOptions};
+
+/// Where to say what went wrong if the game had to restart itself.
+const CRASH_FILE: &str = "digdug-crash.txt";
 
 /// Colour of the frame-rate counter.
 const COUNTER_RGB: u32 = 0x60FF60;
@@ -401,8 +405,15 @@ fn main() {
     };
     println!("[0a] ROMs loaded in {:?}", t0.elapsed());
 
+    let settings_file = args.iter().position(|a| a == "--settings").and_then(|i| args.get(i + 1));
+    let settings_file = settings_file.map_or(Path::new(settings::FILE), Path::new);
+    let mut high_scores = HighScores::open(&settings_file.with_file_name(high_scores::FILE));
+
     let t1 = Instant::now();
-    let mut machine = DigDugMachine::new(initial_roms);
+    // The checks always start from the same cabinet.
+    let checking = args.iter().any(|a| a == "--headless-test" || a == "--snapshot-modes");
+    let chip = if checking { [0; 64] } else { high_scores.chip() };
+    let mut machine = DigDugMachine::with_high_scores(initial_roms, chip);
     println!("[0b] Machine booted to title screen in {:?}", t1.elapsed());
     let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut window_fb = vec![0u32; TELEMETRY_WINDOW_WIDTH * WINDOW_HEIGHT];
@@ -414,8 +425,6 @@ fn main() {
     }
 
     // Saved settings first; the command line wins over them.
-    let settings_file = args.iter().position(|a| a == "--settings").and_then(|i| args.get(i + 1));
-    let settings_file = settings_file.map_or(Path::new(settings::FILE), Path::new);
     let mut settings = Settings::load(settings_file);
     // --fullscreen or --window-size start in the widescreen view, as before.
     if display.widescreen() {
@@ -1002,7 +1011,15 @@ fn main() {
                     None => starter = None,
                 }
             }
-            machine.run_frame();
+            if let Some(report) = machine.run_frame_or_restart() {
+                let file = settings_file.with_file_name(CRASH_FILE);
+                eprintln!("digdug: the game restarted itself; see {}", file.display());
+                let _ = std::fs::write(file, report);
+                starter = None;
+            }
+            if !test_window_frames {
+                high_scores.keep(&machine.bus.earom);
+            }
             audio.push_frame(
                 &machine.bus.sound_regs_tick0,
                 &machine.bus.sound_regs,

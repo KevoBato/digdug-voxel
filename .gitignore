@@ -24,5 +24,9 @@ screenshots/
 # Settings the in-game menu saves
 /digdug-settings.txt
 
+# High scores, and a report if the game had to restart
+/digdug-highscores.*
+/digdug-crash.txt
+
 # iPhone apps, which may have ROMs added
 /ipa/

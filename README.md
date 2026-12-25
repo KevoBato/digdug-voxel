@@ -97,6 +97,9 @@ In the menu, **A** chooses and **B** goes back.
 The menu also sets the volume, picture, frame rate limit, lives, difficulty, 3D steering and stick dead
 zone. Lives and difficulty change with the next new game. Settings are kept in `digdug-settings.txt`.
 
+High scores are kept in `digdug-highscores.bin` beside it; delete that file to start the table afresh. If the
+game ever has to restart itself, `digdug-crash.txt` says why.
+
 ### Command-line options
 
 | Option | Effect |
@@ -246,6 +249,7 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | [`src/bin/verify_decomp.rs`](src/bin/verify_decomp.rs) | Differential verification CLI driver with scripted input playback |
 | [`src/bin/replay.rs`](src/bin/replay.rs) | Long input replay runner with explicit cabinet switches, compact CSV output and actual gameplay coverage totals |
 | [`src/video.rs`](src/video.rs) | Upright `224x288` CRT scanline renderer (36x28 tilemap + 64 hardware sprites in `16x16`/`32x32` flip modes), top control bar, and `[Tab]` hardware/memory inspector |
+| [`src/high_scores.rs`](src/high_scores.rs) | Keeps the high-score chip's contents in a file |
 | [`src/audio.rs`](src/audio.rs) | Real-time 44.1 kHz 3-channel Namco WSG wavetable synthesizer driven by dual 120 Hz sub-frame register snapshots |
 | [`src/rom.rs`](src/rom.rs) | Runtime loader, `digdug.zip` auto-extractor, and ROT90 tile/sprite/PROM decoder |
 | [`src/menu.rs`](src/menu.rs) | In-game menu for keyboard, controller and touch |
