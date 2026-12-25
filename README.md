@@ -4,19 +4,8 @@
 
 <p align="center"><em>An unofficial fan project, not affiliated with or endorsed by Bandai Namco.</em></p>
 
-A native Rust translation of Namco's **Dig Dug** (1982, Rev 2), paired with an implementation of its triple-Z80 arcade hardware interfaces.
-
-The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/decomp.rs), using the original register and memory layouts. Hardware support includes Namco `06XX`/`51XX`/`53XX` I/O, ER2055 high-score EAROM state, video, and Namco WSG audio. The project targets a native port; rebuilding the original ROM binary is outside its scope. Translation completeness and full hardware equivalence have not been established.
-
-<p align="center">
-  <img src="docs/screenshot_arcade.png" alt="Dig Dug Arcade Window" width="380" />
-  &nbsp;&nbsp;
-  <img src="docs/screenshot_inspector.png" alt="Dig Dug Live Hardware & Memory Inspector" width="540" />
-</p>
-
-This version is built on [Suspence00/digdug-decomp](https://github.com/Suspence00/digdug-decomp). It
-adds widescreen, voxel, first-person and third-person views with solid voxel characters, controller
-support, an in-game menu and an iPhone app.
+Play the 1982 arcade classic **Dig Dug** in 3D on Windows and iPhone. Dig through a voxel world, go down the
+tunnels in first or third person, or play it the original way. Bring your own `digdug.zip`.
 
 <p align="center">
   <img src="docs/screenshot_voxel.png" alt="Voxel view: Dig Dug tunnelling towards a Pooka" width="460" />
@@ -28,6 +17,14 @@ support, an in-game menu and an iPhone app.
   &nbsp;
   <img src="docs/screenshot_rom_screen.png" alt="The Windows screen that asks for digdug.zip" width="345" />
 </p>
+
+- **Five views:** classic, widescreen, voxel, first person and third person, with solid voxel characters
+- **Controllers** on Windows and iPhone, and touch controls on iPhone
+- **In-game menu** for the view, volume, lives, difficulty and more
+- **Support for high-resolution texture packs** (none are included)
+
+Built on [Suspence00/digdug-decomp](https://github.com/Suspence00/digdug-decomp), which translated the
+arcade game to Rust.
 
 ---
 
@@ -158,6 +155,14 @@ roms/extracted/
 ```
 
 Normal gameplay executes Rust functions. These files remain necessary for sprite/tile bitmaps, color PROM lookup tables, WSG audio waveforms, stage/music data tables, and startup checks. The differential verifier also reads program ROM bytes as its reference input.
+
+---
+
+## How it works
+
+A native Rust translation of Namco's **Dig Dug** (1982, Rev 2), paired with an implementation of its triple-Z80 arcade hardware interfaces.
+
+The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/decomp.rs), using the original register and memory layouts. Hardware support includes Namco `06XX`/`51XX`/`53XX` I/O, ER2055 high-score EAROM state, video, and Namco WSG audio. The project targets a native port; rebuilding the original ROM binary is outside its scope. Translation completeness and full hardware equivalence have not been established.
 
 ---
 
