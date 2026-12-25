@@ -17,7 +17,18 @@ use crate::modes::{mix_rgb, scale_rgb, BillboardStyle, Camera, Heightfield};
 use crate::scene::{Scene, SpriteImage, EYE_BLACK, FIELD_ROWS, FIELD_TOP, PLAYER_SPRITE};
 
 /// Thickest a figure gets, in cubes, either side of its middle.
-pub const MAX_HALF_DEPTH: i32 = 6;
+pub const MAX_HALF_DEPTH: i32 = 8;
+
+/// Colour for holes closed in by a figure's own art (the arcade shows the
+/// black tunnel through them, so they read as dark outline).
+const HOLE_DARK: u32 = 0xFF_0C0C0C;
+
+/// How far, in pixels, a pixel looks for the thickest point of the part it
+/// belongs to, so arms and arrows stay thin and bodies get round.
+const PART_RADIUS: i32 = 4;
+
+/// Size of a figure against its flat cut-out.
+const FIGURE_FIT: f32 = 0.9;
 
 /// Face directions: +u (right), -u, +v (down), -v (up), +d (front), -d (back).
 const NORMALS: [(i32, i32, i32); 6] = [
@@ -48,92 +59,269 @@ pub struct VoxelModel {
     pub cubes: usize,
 }
 
-fn is_detail(p: u32) -> bool {
-    if p == EYE_BLACK {
-        return true;
-    }
+fn is_bright(p: u32) -> bool {
     let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
-    // Whites of eyes, goggles and highlights.
     r.min(g).min(b) > 0xB0
+}
+
+/// Pixels in 8-connected groups, as group ids per pixel (`usize::MAX` for
+/// pixels `member` rejects) and each group's size.
+fn groups(w: usize, h: usize, member: &dyn Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
+    let mut id = vec![usize::MAX; w * h];
+    let mut sizes = Vec::new();
+    for start in 0..w * h {
+        if id[start] != usize::MAX || !member(start) {
+            continue;
+        }
+        let g = sizes.len();
+        let mut n = 0;
+        let mut todo = vec![start];
+        id[start] = g;
+        while let Some(i) = todo.pop() {
+            n += 1;
+            let (x, y) = ((i % w) as i32, (i / w) as i32);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let j = ny as usize * w + nx as usize;
+                    if id[j] == usize::MAX && member(j) {
+                        id[j] = g;
+                        todo.push(j);
+                    }
+                }
+            }
+        }
+        sizes.push(n);
+    }
+    (id, sizes)
+}
+
+/// The picture with holes closed in by its own art filled dark. Gaps open
+/// to the edge stay empty.
+fn close_holes(w: usize, h: usize, pixels: &[u32]) -> Vec<u32> {
+    let mut outside = vec![false; w * h];
+    let mut todo: Vec<usize> = (0..w * h)
+        .filter(|&i| {
+            let (x, y) = (i % w, i / w);
+            x == 0 || y == 0 || x + 1 == w || y + 1 == h
+        })
+        .collect();
+    while let Some(i) = todo.pop() {
+        if outside[i] || pixels[i] != 0 {
+            continue;
+        }
+        outside[i] = true;
+        let (x, y) = (i % w, i / w);
+        if x > 0 {
+            todo.push(i - 1);
+        }
+        if x + 1 < w {
+            todo.push(i + 1);
+        }
+        if y > 0 {
+            todo.push(i - w);
+        }
+        if y + 1 < h {
+            todo.push(i + w);
+        }
+    }
+    pixels
+        .iter()
+        .zip(outside)
+        .map(|(&p, out)| if p == 0 && !out { HOLE_DARK } else { p })
+        .collect()
+}
+
+/// Distance of each filled pixel to the nearest empty one, in pixels
+/// (3-4 chamfer, so steps of a third).
+fn outline_distance(w: usize, h: usize, pixels: &[u32]) -> Vec<f32> {
+    let filled = |x: i32, y: i32| {
+        x >= 0
+            && y >= 0
+            && (x as usize) < w
+            && (y as usize) < h
+            && pixels[y as usize * w + x as usize] != 0
+    };
+    let big = 1_000i32;
+    let mut dist = vec![big; w * h];
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = y as usize * w + x as usize;
+            if !filled(x, y) {
+                dist[i] = 0;
+                continue;
+            }
+            let mut best = big;
+            for (dx, dy, step) in [(-1, 0, 3), (0, -1, 3), (-1, -1, 4), (1, -1, 4)] {
+                let (nx, ny) = (x + dx, y + dy);
+                let n = if nx < 0 || ny < 0 || nx >= w as i32 {
+                    0
+                } else {
+                    dist[ny as usize * w + nx as usize]
+                };
+                best = best.min(n + step);
+            }
+            dist[i] = best;
+        }
+    }
+    for y in (0..h as i32).rev() {
+        for x in (0..w as i32).rev() {
+            let i = y as usize * w + x as usize;
+            if dist[i] == 0 {
+                continue;
+            }
+            for (dx, dy, step) in [(1, 0, 3), (0, 1, 3), (1, 1, 4), (-1, 1, 4)] {
+                let (nx, ny) = (x + dx, y + dy);
+                let n = if nx < 0 || nx >= w as i32 || ny >= h as i32 {
+                    0
+                } else {
+                    dist[ny as usize * w + nx as usize]
+                };
+                dist[i] = dist[i].min(n + step);
+            }
+        }
+    }
+    dist.into_iter().map(|d| d as f32 / 3.0).collect()
 }
 
 impl VoxelModel {
     /// Builds the model of one picture (`0` pixels are empty).
+    ///
+    /// Each pixel becomes a column of cubes through the figure. A pixel's
+    /// depth follows a rounded cross-section of the part it belongs to: a
+    /// body about as deep as it is wide, a one-pixel arm or arrow only two
+    /// cubes deep. Small bright spots and eye black (eyes, goggles, teeth)
+    /// stand one cube proud of the front. The back shows the same picture
+    /// without those spots, so a figure keeps its colours from behind.
     pub fn build(w: usize, h: usize, pixels: &[u32]) -> Self {
-        let filled = |x: i32, y: i32| {
-            x >= 0
-                && y >= 0
-                && (x as usize) < w
-                && (y as usize) < h
-                && pixels[y as usize * w + x as usize] != 0
-        };
+        let pixels = close_holes(w, h, pixels);
+        let filled_count = pixels.iter().filter(|&&p| p != 0).count().max(1);
 
-        // Distance to the outline, by two chamfer passes.
-        let big = 1_000i32;
-        let mut dist = vec![big; w * h];
+        // Details (eyes, mouths, goggles): eye black; small bright groups;
+        // and small same-colour groups closed in by the rest of the figure.
+        // A white body or a belt that reaches the outline is body.
+        let small = |n: usize| n * 8 <= filled_count;
+        let (bright_id, bright_sizes) = groups(w, h, &|i| pixels[i] != 0 && is_bright(pixels[i]));
+        let mut same_id = vec![usize::MAX; w * h];
+        let mut same_info: Vec<(usize, bool)> = Vec::new(); // (size, touches the outline)
+        for start in 0..w * h {
+            if pixels[start] == 0 || same_id[start] != usize::MAX {
+                continue;
+            }
+            let g = same_info.len();
+            let colour = pixels[start];
+            let (mut n, mut edge) = (0, false);
+            let mut todo = vec![start];
+            same_id[start] = g;
+            while let Some(i) = todo.pop() {
+                n += 1;
+                let (x, y) = ((i % w) as i32, (i / w) as i32);
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        edge = true;
+                        continue;
+                    }
+                    let j = ny as usize * w + nx as usize;
+                    if pixels[j] == 0 {
+                        edge = true;
+                    } else if pixels[j] == colour && same_id[j] == usize::MAX {
+                        same_id[j] = g;
+                        todo.push(j);
+                    }
+                }
+            }
+            same_info.push((n, edge));
+        }
+        let detail: Vec<bool> = (0..w * h)
+            .map(|i| {
+                if pixels[i] == 0 {
+                    return false;
+                }
+                let (n, edge) = same_info[same_id[i]];
+                pixels[i] == EYE_BLACK
+                    || (bright_id[i] != usize::MAX && small(bright_sizes[bright_id[i]]))
+                    || (!edge && small(n))
+            })
+            .collect();
+
+        // Back colours: details take the colour of the nearest plain pixel.
+        let mut back = vec![0u32; w * h];
+        let mut todo = std::collections::VecDeque::new();
+        for i in 0..w * h {
+            if pixels[i] != 0 && !detail[i] {
+                back[i] = pixels[i];
+                todo.push_back(i);
+            }
+        }
+        while let Some(i) = todo.pop_front() {
+            let (x, y) = (i % w, i / w);
+            let mut near = Vec::with_capacity(4);
+            if x > 0 {
+                near.push(i - 1);
+            }
+            if x + 1 < w {
+                near.push(i + 1);
+            }
+            if y > 0 {
+                near.push(i - w);
+            }
+            if y + 1 < h {
+                near.push(i + w);
+            }
+            for j in near {
+                if pixels[j] != 0 && back[j] == 0 {
+                    back[j] = back[i];
+                    todo.push_back(j);
+                }
+            }
+        }
+
+        // Rounded depth: distance to the outline against the thickest point
+        // nearby (the part's own radius).
+        let dist = outline_distance(w, h, &pixels);
+        let mut half = vec![0i32; w * h];
         for y in 0..h as i32 {
             for x in 0..w as i32 {
                 let i = y as usize * w + x as usize;
-                if !filled(x, y) {
-                    dist[i] = 0;
+                if pixels[i] == 0 {
                     continue;
                 }
-                let mut best = big;
-                for (dx, dy, step) in [(-1, 0, 3), (0, -1, 3), (-1, -1, 4), (1, -1, 4)] {
-                    let (nx, ny) = (x + dx, y + dy);
-                    let n = if nx < 0 || ny < 0 || nx >= w as i32 {
-                        0
-                    } else {
-                        dist[ny as usize * w + nx as usize]
-                    };
-                    best = best.min(n + step);
+                let mut radius = dist[i];
+                for dy in -PART_RADIUS..=PART_RADIUS {
+                    for dx in -PART_RADIUS..=PART_RADIUS {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0
+                            && ny >= 0
+                            && nx < w as i32
+                            && ny < h as i32
+                            && dx * dx + dy * dy <= PART_RADIUS * PART_RADIUS
+                        {
+                            radius = radius.max(dist[ny as usize * w + nx as usize]);
+                        }
+                    }
                 }
-                dist[i] = best;
-            }
-        }
-        for y in (0..h as i32).rev() {
-            for x in (0..w as i32).rev() {
-                let i = y as usize * w + x as usize;
-                if dist[i] == 0 {
-                    continue;
-                }
-                for (dx, dy, step) in [(1, 0, 3), (0, 1, 3), (1, 1, 4), (-1, 1, 4)] {
-                    let (nx, ny) = (x + dx, y + dy);
-                    let n = if nx < 0 || nx >= w as i32 || ny >= h as i32 {
-                        0
-                    } else {
-                        dist[ny as usize * w + nx as usize]
-                    };
-                    dist[i] = dist[i].min(n + step);
-                }
+                let t = (dist[i] / radius).min(1.0);
+                let round = (1.0 - (1.0 - t) * (1.0 - t)).sqrt();
+                half[i] = (radius * 0.95 * round)
+                    .round()
+                    .clamp(1.0, MAX_HALF_DEPTH as f32) as i32;
             }
         }
 
-        // Body colour: the commonest colour that isn't a detail.
-        let mut counts: HashMap<u32, usize> = HashMap::new();
-        for &p in pixels.iter().filter(|&&p| p != 0 && !is_detail(p)) {
-            *counts.entry(p).or_default() += 1;
-        }
-        let body = counts
-            .into_iter()
-            .max_by_key(|&(c, n)| (n, c))
-            .map(|(c, _)| c);
-
-        // Each pixel spans d in [back, front): thicker in the middle, with
-        // details one cube proud of the front.
         let span = |x: i32, y: i32| -> Option<(i32, i32)> {
-            if !filled(x, y) {
+            if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
                 return None;
             }
             let i = y as usize * w + x as usize;
-            // Round-ish bodies: about as deep as they are wide in the middle,
-            // one cube either side at the outline. (Distances are in thirds
-            // of a pixel, from a 3-4 chamfer.)
-            let half = ((dist[i] as f32 / 3.0) * 0.85)
-                .round()
-                .clamp(1.0, MAX_HALF_DEPTH as f32) as i32;
-            let front = if is_detail(pixels[i]) { half + 1 } else { half };
-            Some((-half, front))
+            if pixels[i] == 0 {
+                return None;
+            }
+            let front = if detail[i] { half[i] + 1 } else { half[i] };
+            Some((-half[i], front))
         };
         let occupied = |x: i32, y: i32, d: i32| span(x, y).is_some_and(|(b, f)| d >= b && d < f);
 
@@ -141,12 +329,13 @@ impl VoxelModel {
         let mut cubes = 0;
         for y in 0..h as i32 {
             for x in 0..w as i32 {
-                let Some((back, front)) = span(x, y) else {
+                let Some((back_d, front_d)) = span(x, y) else {
                     continue;
                 };
-                let p = pixels[y as usize * w + x as usize];
-                let back_rgb = if is_detail(p) { body.unwrap_or(p) } else { p };
-                for d in back..front {
+                let i = y as usize * w + x as usize;
+                let p = pixels[i];
+                let back_rgb = back[i];
+                for d in back_d..front_d {
                     cubes += 1;
                     for (dir, &(nu, nv, nd)) in NORMALS.iter().enumerate() {
                         if occupied(x + nu, y + nv, d + nd) {
@@ -320,17 +509,14 @@ pub fn draw_voxel_sprites(
         if zf_center < 1.5 || zf_center > cam.far {
             continue;
         }
-        let s = style.scale.min(style.max_height / spr.h.max(1) as f32);
+        // A touch smaller than the cut-outs, so a figure fits inside the
+        // 16-pixel-wide tunnel with its walls showing either side.
+        let s = style.scale.min(style.max_height / spr.h.max(1) as f32) * FIGURE_FIT;
+        // Figures stand on the tunnel floor. One out in the dirt (a rock
+        // still buried, an enemy ghosting through) sits half sunk into it,
+        // so it neither floats on top nor disappears.
         let base = if hf.terrain_height(cx, wy) >= hf.dirt * 0.5 {
-            hf.dirt
-        } else {
-            0.0
-        };
-        // As for the cut-outs: Dig Dug and big sprites aren't hidden by the
-        // near edge of the tunnel they stand in.
-        let sticks_out = spr.slot == PLAYER_SPRITE || spr.w > 16;
-        let bias = if style.over_dirt && sticks_out && base == 0.0 {
-            (hf.dirt * zf_center / cam.z.max(1.0) + 1.5).min(10.0)
+            (hf.dirt - spr.h as f32 * s * 0.5).max(0.0)
         } else {
             0.0
         };
@@ -465,7 +651,7 @@ pub fn draw_voxel_sprites(
             } else {
                 shaded
             };
-            fill_polygon(&pts, zsum / 4.0 - bias, rgb, out, depth, w, h);
+            fill_polygon(&pts, zsum / 4.0, rgb, out, depth, w, h);
         }
     }
 }
@@ -525,6 +711,98 @@ mod tests {
             .find(|f| f.dir == 5 && f.u == 6 && f.v == 6)
             .unwrap();
         assert_eq!(eye_back.rgb, 0xCC2020);
+    }
+
+    #[test]
+    fn a_white_body_is_body_and_its_back_stays_white() {
+        // A white disc with a dark-blue belt across it: the white is the
+        // body, and the belt reaches the outline, so it is body too.
+        let mut px: Vec<u32> = disc(16)
+            .into_iter()
+            .map(|p| if p != 0 { 0xFF_DEDEDE } else { 0 })
+            .collect();
+        for x in 0..16 {
+            if px[10 * 16 + x] != 0 {
+                px[10 * 16 + x] = 0xFF_2040C0;
+            }
+        }
+        let m = VoxelModel::build(16, 16, &px);
+        let back = m
+            .faces
+            .iter()
+            .find(|f| f.dir == 5 && f.u == 8 && f.v == 5)
+            .unwrap();
+        assert_eq!(back.rgb, 0xDEDEDE);
+        let band_back = m
+            .faces
+            .iter()
+            .find(|f| f.dir == 5 && f.u == 8 && f.v == 10)
+            .unwrap();
+        assert_eq!(band_back.rgb, 0x2040C0);
+    }
+
+    #[test]
+    fn bodies_are_round_and_thin_parts_stay_thin() {
+        // A 14-wide disc with a one-pixel stick poking out to the right.
+        let (w, h) = (24, 16);
+        let mut px = vec![0u32; w * h];
+        for y in 0..16i32 {
+            for x in 0..16i32 {
+                if (x - 7) * (x - 7) + (y - 7) * (y - 7) <= 49 {
+                    px[y as usize * w + x as usize] = 0xFF_CC2020;
+                }
+            }
+        }
+        for x in 15..24 {
+            px[7 * w + x] = 0xFF_CC2020;
+        }
+        let m = VoxelModel::build(w, h, &px);
+        let depth_at = |u: i16, v: i16| {
+            let front = m
+                .faces
+                .iter()
+                .filter(|f| f.dir == 4 && f.u == u && f.v == v)
+                .map(|f| f.d)
+                .max()
+                .unwrap();
+            let back = m
+                .faces
+                .iter()
+                .filter(|f| f.dir == 5 && f.u == u && f.v == v)
+                .map(|f| f.d)
+                .min()
+                .unwrap();
+            front - back + 1
+        };
+        // About as deep as wide in the middle.
+        assert!(depth_at(7, 7) >= 10, "middle depth {}", depth_at(7, 7));
+        assert!(depth_at(21, 7) <= 2, "stick depth {}", depth_at(21, 7));
+    }
+
+    #[test]
+    fn holes_closed_in_by_the_art_are_filled_dark() {
+        let mut px = disc(16);
+        px[8 * 16 + 8] = 0;
+        let m = VoxelModel::build(16, 16, &px);
+        assert!(m
+            .faces
+            .iter()
+            .any(|f| f.dir == 4 && f.u == 8 && f.v == 8 && f.rgb == HOLE_DARK & 0xFF_FFFF));
+    }
+
+    #[test]
+    fn a_small_closed_in_mark_is_a_face_detail_not_on_the_back() {
+        let mut px = disc(16);
+        for x in 6..10 {
+            px[11 * 16 + x] = 0xFF_401060;
+        }
+        let m = VoxelModel::build(16, 16, &px);
+        let back = m
+            .faces
+            .iter()
+            .find(|f| f.dir == 5 && f.u == 7 && f.v == 11)
+            .unwrap();
+        assert_eq!(back.rgb, 0xCC2020);
     }
 
     #[test]

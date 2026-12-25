@@ -136,9 +136,14 @@ fed once per tick, so speed and timing never change. Drawing is separate:
 In the 3D views every sprite is drawn as a chunky 3D-pixel figure built from
 its own picture (each animation frame and facing, for Dig Dug, Pookas,
 Fygars, rocks, vegetables, the hose and fire): each pixel becomes a column of
-cubes, bodies are deeper in the middle than at the edges, eyes and other
-bright details stand out on the front, and the back shows the body colour.
-Models are built once per picture and cached.
+cubes. Each part gets a rounded cross-section, so a body is about as deep as
+it is wide while a one-pixel arm, arrow or tail stays two cubes thin. Holes
+closed in by the art are filled dark. Eyes, mouths and other small marks
+inside the figure stand one cube out on the front; the back shows the same
+picture without them, so a figure keeps its colours from behind. Figures are
+drawn at 90% of the cut-out size so they fit inside the tunnel, stand on the
+tunnel floor, and sit half sunk when out in the dirt. Models are built once
+per picture and cached.
 
 - Voxel overview and follow: figures keep one facing, so turning the camera
   (Q/E) shows their sides and backs. Rocks are figures too.
