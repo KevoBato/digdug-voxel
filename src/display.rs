@@ -3,18 +3,24 @@
 //! The 224x288 picture keeps square pixels and stays centered. During play, the dirt and
 //! sky art continues, dimmed, to the left and right so a 16:9 screen has no empty bars.
 //! This is scenery only: the playable field is unchanged.
+use std::path::PathBuf;
+
 use crate::hardware::DigDugMachine;
+use crate::hd::HdRenderer;
+use crate::texture_pack::TexturePack;
 use crate::video::{ARCADE_HEIGHT, ARCADE_WIDTH, TILEADDR};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayOptions {
     pub fullscreen: bool,
     pub window_size: Option<(usize, usize)>,
     pub integer_scale: bool,
+    pub texture_pack: Option<PathBuf>,
 }
 
 impl DisplayOptions {
-    /// Reads `--fullscreen`, `--window-size WxH` and `--integer-scale`, ignoring other flags.
+    /// Reads `--fullscreen`, `--window-size WxH`, `--integer-scale` and
+    /// `--texture-pack FOLDER`, ignoring other flags.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut options = Self::default();
         let mut args = args.iter();
@@ -30,6 +36,9 @@ impl DisplayOptions {
                     options.window_size =
                         Some(size.ok_or("--window-size needs WIDTHxHEIGHT, from 224x288 to 7680x4320")?);
                 }
+                "--texture-pack" => {
+                    options.texture_pack = Some(args.next().ok_or("--texture-pack needs a folder")?.into());
+                }
                 _ => {}
             }
         }
@@ -37,15 +46,15 @@ impl DisplayOptions {
     }
 
     pub fn widescreen(&self) -> bool {
-        self.fullscreen || self.window_size.is_some()
+        self.fullscreen || self.window_size.is_some() || self.texture_pack.is_some()
     }
 }
 
 /// Where one output pixel samples: two source pixels and the blend toward the second
 /// (0..=256). `None` is outside the picture.
-type Sample = Option<(usize, usize, u32)>;
+pub(crate) type Sample = Option<(usize, usize, u32)>;
 
-fn axis(output: usize, source: usize, scale: f64) -> Vec<Sample> {
+pub(crate) fn axis(output: usize, source: usize, scale: f64) -> Vec<Sample> {
     (0..output)
         .map(|i| {
             let position = (i as f64 + 0.5 - output as f64 / 2.0) / scale + source as f64 / 2.0;
@@ -62,7 +71,7 @@ fn axis(output: usize, source: usize, scale: f64) -> Vec<Sample> {
         .collect()
 }
 
-fn blend(a: u32, b: u32, weight: u32) -> u32 {
+pub(crate) fn blend(a: u32, b: u32, weight: u32) -> u32 {
     if weight == 0 || a == b {
         return a;
     }
@@ -73,7 +82,7 @@ fn blend(a: u32, b: u32, weight: u32) -> u32 {
     mix(16) | mix(8) | mix(0)
 }
 
-fn scale_for(width: usize, height: usize, integer: bool) -> f64 {
+pub(crate) fn scale_for(width: usize, height: usize, integer: bool) -> f64 {
     let fit = (width as f64 / ARCADE_WIDTH as f64).min(height as f64 / ARCADE_HEIGHT as f64);
     if integer { fit.floor().max(1.0) } else { fit }
 }
@@ -87,9 +96,21 @@ pub struct WidePresenter {
     wide: Vec<u32>,
     stretched: Vec<u32>,
     output: Vec<u32>,
+    hd: Option<HdRenderer>,
 }
 
 impl WidePresenter {
+    /// Also opens the texture pack, if one was chosen.
+    pub fn from_options(options: &DisplayOptions) -> Result<Self, String> {
+        let mut presenter = Self::new(options.integer_scale);
+        if let Some(folder) = &options.texture_pack {
+            let pack = TexturePack::open(folder)?;
+            eprintln!("Texture pack: {} pictures, up to {}x", pack.count, pack.scale);
+            presenter.hd = Some(HdRenderer::new(pack));
+        }
+        Ok(presenter)
+    }
+
     pub fn new(integer_scale: bool) -> Self {
         Self {
             integer_scale,
@@ -100,6 +121,7 @@ impl WidePresenter {
             wide: Vec::new(),
             stretched: Vec::new(),
             output: Vec::new(),
+            hd: None,
         }
     }
 
@@ -127,6 +149,10 @@ impl WidePresenter {
         width: usize,
         height: usize,
     ) -> &[u32] {
+        if self.hd.is_some() {
+            let hd = self.hd.as_mut().unwrap();
+            return hd.present(machine, self.integer_scale, width, height);
+        }
         self.resize(width, height);
         self.compose(machine, arcade);
         for (source, line) in self.wide.chunks_exact(self.source_width).zip(self.stretched.chunks_exact_mut(width)) {

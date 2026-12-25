@@ -186,7 +186,8 @@ fn present(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(code) = digdug_re::scene_dump::run_from_args(&args[1..]) {
+    let tool = digdug_re::scene_dump::run_from_args(&args[1..]);
+    if let Some(code) = tool.or_else(|| digdug_re::texture_pack::run_from_args(&args[1..])) {
         std::process::exit(code);
     }
     let display = DisplayOptions::parse(&args[1..]).unwrap_or_else(|message| {
@@ -368,7 +369,10 @@ fn main() {
             (1280, 720)
         })
     };
-    let mut wide = WidePresenter::new(display.integer_scale);
+    let mut wide = WidePresenter::from_options(&display).unwrap_or_else(|message| {
+        eprintln!("digdug: {message}");
+        std::process::exit(64);
+    });
     let mut renderer = ModeRenderer::new(mode);
     let mut scene = Scene::new();
     let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];

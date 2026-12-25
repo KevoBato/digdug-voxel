@@ -14,7 +14,7 @@ use crate::video::{render_arcade_frame, save_png, ARCADE_HEIGHT, ARCADE_WIDTH, T
 
 pub const USAGE: &str = "\
 digdug --dump-scene FRAMES [--scene-script FILE] [--output FILE]
-       [--screenshot FILE.png [--window-size WxH] [--integer-scale]]
+       [--screenshot FILE.png [--window-size WxH] [--integer-scale] [--texture-pack FOLDER]]
 
 Runs FRAMES frames from power-on without a window and prints the scene as JSON.
 By default a coin and 1P start are pressed from frame 200. A script replaces those
@@ -419,7 +419,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--output" => options.output = Some(value()?),
             "--screenshot" => options.screenshot = Some(value()?),
             // Checked by `DisplayOptions::parse`.
-            "--window-size" => drop(value()?),
+            "--window-size" | "--texture-pack" => drop(value()?),
             "--integer-scale" => {}
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
@@ -442,7 +442,7 @@ fn dump(args: &[String]) -> Result<(), String> {
         let mut arcade = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
         render_arcade_frame(&machine.bus.shared_ram, machine.bus.video_latch, &machine.bus.roms, &mut arcade);
         let (width, height) = display.window_size.unwrap_or((1920, 1080));
-        let mut presenter = WidePresenter::new(display.integer_scale);
+        let mut presenter = WidePresenter::from_options(&display)?;
         let picture = presenter.present(&machine, &arcade, width, height);
         save_png(Path::new(path), picture, width, height).map_err(|e| format!("{path}: {e}"))?;
     }
