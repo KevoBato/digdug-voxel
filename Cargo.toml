@@ -1,6 +1,6 @@
 [package]
 name = "digdug-re"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Native Rust translation and arcade hardware implementation of Namco's Dig Dug (1982) triple-Z80 system"
 license = "MIT"
