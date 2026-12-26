@@ -16,7 +16,7 @@ path = "src/bin/analyze.rs"
 
 # iOS has its own app around the library, in `ios/`.
 [target.'cfg(not(any(target_os = "ios", target_os = "linux")))'.dependencies]
-minifb = "0.27"
+minifb = "0.29"
 
 # On Linux the window is always an X11 one, which Wayland desktops show too,
 # so that `src/linux.rs` has only one kind to draw in.
