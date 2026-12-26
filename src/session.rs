@@ -15,6 +15,10 @@ pub const INPUT_COIN: u8 = 0x40;
 pub const INPUT_START2: u8 = 0x80;
 
 const MOST_CREDITS: u8 = 99;
+/// Ticks from the first coin, or a game's end, until a game can start. The
+/// page that asks for the start button comes up by then, and it takes the
+/// title off the screen.
+const SETTLING: u8 = 6;
 
 #[derive(Clone)]
 pub struct Session {
@@ -27,6 +31,9 @@ pub struct Session {
     /// What to play in each half of the last tick.
     pub voices: [[Voice; 3]; 2],
     held: u8,
+    settling: u8,
+    /// The start button that was pressed, until the game can start.
+    start: u8,
 }
 
 fn stick(buttons: u8, pressed: u8) -> Stick {
@@ -38,13 +45,14 @@ fn stick(buttons: u8, pressed: u8) -> Stick {
 impl Session {
     pub fn new(roms: DigDugRoms) -> Self {
         let world = World::new(Arc::new(Tables::new(&roms)), Rules::default());
-        Self { world, roms: Arc::new(roms), buttons: 0, credits: 0, ticks: 0, voices: Default::default(), held: 0 }
+        Self { world, roms: Arc::new(roms), buttons: 0, credits: 0, ticks: 0, voices: Default::default(), held: 0, settling: 0, start: 0 }
     }
 
     /// Back to the title. The best scores stay.
     pub fn restart(&mut self, rules: Rules) {
         self.world = self.world.restarted(rules);
         (self.credits, self.held, self.voices) = (0, 0, Default::default());
+        (self.settling, self.start) = (0, 0);
     }
 
     /// Goes on by a sixtieth of a second.
@@ -53,14 +61,18 @@ impl Session {
         if pressed & INPUT_COIN != 0 && self.credits < MOST_CREDITS {
             self.credits += 1;
         }
-        if !self.world.playing {
-            let price = match pressed {
-                p if p & INPUT_START1 != 0 => 1,
-                p if p & INPUT_START2 != 0 => 2,
-                _ => 0,
-            };
-            if self.credits >= price {
-                self.credits -= price;
+        if self.world.playing || self.credits == 0 {
+            (self.settling, self.start) = (SETTLING, 0);
+        } else {
+            if pressed & (INPUT_START1 | INPUT_START2) != 0 {
+                self.start = pressed;
+            }
+            self.settling = self.settling.saturating_sub(1);
+            if self.settling == 0 && self.start != 0 {
+                let price = if std::mem::take(&mut self.start) & INPUT_START1 != 0 { 1 } else { 2 };
+                if self.credits >= price {
+                    self.credits -= price;
+                }
             }
         }
         self.world.tick(Controls { credits: self.credits, stick: stick(self.buttons, pressed) });
@@ -92,7 +104,7 @@ mod tests {
         let roms = DigDugRoms::load_from_extracted_dir(std::path::Path::new("roms/extracted")).unwrap();
         let mut s = Session::new(roms);
         let press = |s: &mut Session, buttons| {
-            for held in [buttons, buttons, 0, 0] {
+            for held in [buttons, buttons, 0, 0, 0, 0, 0, 0] {
                 s.buttons = held;
                 s.tick();
             }
@@ -114,5 +126,45 @@ mod tests {
         s.restart(Rules { lives: 5, ..Rules::default() });
         assert!(!s.world.playing && s.credits == 0);
         assert_eq!((s.world.best_score, s.world.rules.lives), (54_320, 5));
+    }
+
+    #[test]
+    #[ignore = "requires user-supplied Dig Dug Rev 2 ROMs; run with --include-ignored"]
+    fn a_game_begins_the_same_from_anywhere_in_the_title() {
+        use crate::menu::Starter;
+        use crate::native::BLANK;
+        /// The places on the screen that are taken, a while into the game.
+        fn begin(mut s: Session, mut buttons: impl FnMut(u32, &Session) -> u8) -> Vec<usize> {
+            let (mut n, mut played) = (0, 0);
+            while played < 150 {
+                s.buttons = buttons(n, &s);
+                s.tick();
+                n += 1;
+                played += u32::from(s.world.playing);
+                assert!(n < 400, "no game");
+            }
+            let shown = |(_, p): &(usize, &crate::native::Sprite)| p.x != 0 && p.code != BLANK;
+            s.world.sprites.iter().enumerate().filter(shown).map(|(at, _)| at).collect()
+        }
+        let roms = DigDugRoms::load_from_extracted_dir(std::path::Path::new("roms/extracted")).unwrap();
+        let mut title = Session::new(roms);
+        let slowly = begin(title.clone(), |n, _| match n {
+            5..=10 => INPUT_COIN,
+            100..=105 => INPUT_START1,
+            _ => 0,
+        });
+        for tick in 0..6000 {
+            if tick % 7 == 0 {
+                for players in [1, 2] {
+                    let mut starter = Starter::new(players);
+                    let ours = begin(title.clone(), |_, s| starter.step(s.credits, s.world.playing).unwrap_or(0));
+                    assert_eq!(ours, slowly, "{players} players from the menu at tick {tick}");
+                }
+                // As fast as fingers could.
+                let fast = begin(title.clone(), |n, _| [INPUT_COIN, INPUT_START1].get(n as usize).copied().unwrap_or(0));
+                assert_eq!(fast, slowly, "by hand at tick {tick}");
+            }
+            title.tick();
+        }
     }
 }
