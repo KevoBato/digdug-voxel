@@ -4,6 +4,26 @@ use std::ops::Range;
 /// Sounds, by the places the notes have them in.
 pub mod cue {
     pub const COIN: usize = 0x00;
+    pub const START: usize = 0x01;
+    pub const BEST: usize = 0x02;
+    pub const GAME_OVER: usize = 0x03;
+    pub const CAUGHT: usize = 0x04;
+    pub const DYING: usize = 0x05;
+    pub const LAST_ONE: usize = 0x06;
+    pub const SPARE_LIFE: usize = 0x07;
+    pub const ROUND_WON: usize = 0x08;
+    pub const HURRY: usize = 0x09;
+    pub const CRUSH: usize = 0x0A;
+    pub const POP: usize = 0x0B;
+    pub const SHATTER: usize = 0x0C;
+    pub const ROCK_FALLS: usize = 0x0D;
+    pub const FIRE: usize = 0x0E;
+    pub const SHOOT: usize = 0x0F;
+    pub const PUMP: usize = 0x10;
+    pub const WALK: usize = 0x11;
+    pub const MONSTERS: usize = 0x12;
+    pub const EAT: usize = 0x13;
+    pub const NAMING: usize = 0x14;
     pub const COUNT: usize = 0x16;
 }
 
