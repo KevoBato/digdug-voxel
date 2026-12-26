@@ -10,12 +10,12 @@ Play the 1982 arcade classic **Dig Dug** in 3D on Windows, Linux and iPhone. Dig
 tunnels in first or third person, or play it the original way. Bring your own `digdug.zip`.
 
 <p align="center">
-  <img src="docs/screenshot_voxel.png" alt="Voxel view: Dig Dug tunnelling towards a Pooka" width="460" />
+  <img src="docs/screenshot_voxel.png" alt="Voxel view: Dig Dug digging between two Pookas" width="460" />
   &nbsp;
-  <img src="docs/screenshot_first_person.png" alt="First-person view: a Fygar coming down the tunnel" width="460" />
+  <img src="docs/screenshot_first_person.png" alt="First-person view: harpooning a Pooka" width="460" />
 </p>
 <p align="center">
-  <img src="docs/screenshot_third_person.png" alt="Third-person view from behind Dig Dug" width="460" />
+  <img src="docs/screenshot_third_person.png" alt="Third-person view: Dig Dug pumping up a Fygar" width="460" />
   &nbsp;
   <img src="docs/screenshot_rom_screen.png" alt="The Windows screen that asks for digdug.zip" width="345" />
 </p>
