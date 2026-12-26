@@ -15,6 +15,7 @@ use digdug_re::hardware::{
 use digdug_re::hd3d::{refresh_scene, Hd3d};
 use digdug_re::menu::{self, Action, Menu, Presses, Starter};
 use digdug_re::modes::{
+    MAX_CURVE,
     counter_overlays, draw_counter, is_upright, paint_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode,
     VoxelCamera, VIEW3D_H, VIEW3D_W,
 };
@@ -35,7 +36,7 @@ const COUNTER_RGB: u32 = 0x60FF60;
 // `--3d-4k` lets the 3D views draw up to 3840x2160 with `--cpu` (they stop at
 // 1920x1080 otherwise, since the CPU renderer is costly at 4K).
 const KEY_HELP: &str =
-    "[Esc] Menu  [F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel characters  [N] Detailed dirt  [F10] FPS  [F11] Full screen";
+    "[Esc] Menu  [F1] Classic  [F2] Widescreen  [F3] Voxel  [F4] First-person  [F5] Camera  [F6] Third-person  [Wheel or +/-] Zoom  [Q/E] Orbit  [M] Map  [V] Voxel characters  [N] Detailed dirt  [7] V-curve  [F10] FPS  [F11] Full screen";
 
 /// Draws the open menu for a picture of the given size.
 type MenuPainter<'a> = &'a dyn Fn(usize, usize) -> Vec<Overlay>;
@@ -899,6 +900,9 @@ fn main() {
             }
             if window.is_key_pressed(Key::N, KeyRepeat::No) {
                 settings.detail = !settings.detail;
+            }
+            if window.is_key_pressed(Key::Key7, KeyRepeat::No) {
+                settings.curve = (settings.curve + 1) % (MAX_CURVE + 1);
             }
             if window.is_key_pressed(Key::T, KeyRepeat::No) {
                 settings.turn_controls = !settings.turn_controls;

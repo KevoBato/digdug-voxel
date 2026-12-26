@@ -133,6 +133,7 @@ fn dirt_stays_when_the_look_and_the_view_change_back_and_forth() {
             let mut fresh = ModeRenderer::new(r.mode);
             fresh.voxel_camera = r.voxel_camera;
             fresh.detailed = r.detailed;
+            fresh.curve = r.curve;
             fresh.set_output_size(w, h);
             fresh.render(scene, &arcade, &mut expected);
             let different = expected.iter().zip(&drawn).filter(|(a, b)| far(**a, **b)).count();
@@ -145,11 +146,17 @@ fn dirt_stays_when_the_look_and_the_view_change_back_and_forth() {
         for detailed in [true, false, true, false, true, false] {
             r.detailed = detailed;
             check(&mut r, &scene, &format!("{mode:?} {camera:?}, detailed {detailed}"));
+            // Curved, and flat again.
+            for curve in [1, 3, 0] {
+                r.curve = curve;
+                check(&mut r, &scene, &format!("{mode:?} {camera:?}, detailed {detailed}, curve {curve}"));
+            }
         }
     }
     for step in 0..12usize {
         (r.mode, r.voxel_camera) = VIEWS[step % 4];
         r.detailed = step % 3 != 0;
+        r.curve = step as u32 / 2 % 4;
         // Digging too, sometimes while the other look is on.
         for y in 150..160 {
             let i = y * ARCADE_WIDTH + 192 + step;

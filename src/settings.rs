@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::frame_clock::FrameCap;
 use crate::hardware::DigDugMachine;
-use crate::modes::{ModeRenderer, ViewMode, VoxelCamera, Zoom};
+use crate::modes::{ModeRenderer, ViewMode, VoxelCamera, Zoom, MAX_CURVE};
 
 pub const FILE: &str = "digdug-settings.txt";
 
@@ -38,6 +38,8 @@ pub struct Settings {
     pub figures: bool,
     /// Finer dirt and rocks, soft shadows and glow in the 3D views.
     pub detail: bool,
+    /// How much the 3D world curves away, 0 for flat.
+    pub curve: u32,
     pub map: bool,
     /// The third-person camera turns to stay behind Dig Dug.
     pub turn_controls: bool,
@@ -62,6 +64,7 @@ impl Default for Settings {
             chase_zoom: 1.0,
             figures: true,
             detail: true,
+            curve: 0,
             map: true,
             turn_controls: false,
             fullscreen: false,
@@ -111,6 +114,7 @@ impl Settings {
                 "chase_zoom" => s.chase_zoom = zoom(s.chase_zoom),
                 "figures" => s.figures = on(s.figures),
                 "detail" => s.detail = on(s.detail),
+                "v_curve" => s.curve = number(s.curve, MAX_CURVE),
                 "map" => s.map = on(s.map),
                 // Files from before the fixed camera say `turn_controls`,
                 // which is left out so that they start with it.
@@ -141,6 +145,7 @@ impl Settings {
             ("chase_zoom", format!("{:.2}", self.chase_zoom)),
             ("figures", on(self.figures).into()),
             ("detail", on(self.detail).into()),
+            ("v_curve", self.curve.to_string()),
             ("map", on(self.map).into()),
             ("camera_behind", on(self.turn_controls).into()),
             ("fullscreen", on(self.fullscreen).into()),
@@ -172,6 +177,7 @@ impl Settings {
         r.voxel_camera = self.camera;
         r.voxel_figures = self.figures;
         r.detailed = self.detail;
+        r.curve = self.curve;
         r.show_map = self.map;
         r.relative_controls = self.turn_controls;
         r.aim_zoom(self.follow_zoom, self.chase_zoom);
@@ -231,6 +237,7 @@ mod tests {
             chase_zoom: 2.25,
             figures: false,
             detail: false,
+            curve: 2,
             fps: 144,
             volume: 3,
             lives: 3,

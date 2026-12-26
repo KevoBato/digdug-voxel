@@ -739,7 +739,7 @@ pub(crate) fn render_column(
         let per_pixel = z / focal * D as f32;
         let level = if per_pixel < 1.0 { 0 } else if per_pixel < 2.0 { 1 } else if per_pixel < 4.0 { 2 } else { 3 };
         let (high, colour) = detail.sample(hf, cx, cy, level);
-        let row = |height: f32, z: f32| cam.horizon + (cam.z - height) * focal / z;
+        let row = |height: f32, z: f32| cam.horizon + (cam.above(z) - height) * focal / z;
         if let Some((_, lx)) = last.filter(|l| high > l.0 + 0.01) {
             let top = (row(high, z) as i32).max(0);
             if top < ybuf {
@@ -753,7 +753,7 @@ pub(crate) fn render_column(
                 let along = if across { cy } else { cx };
                 let haze = fog_amount(cam, z).min(1.0);
                 for y in top..ybuf {
-                    let at = (cam.z - (y as f32 + 0.5 - cam.horizon) * z / focal).min(high);
+                    let at = (cam.above(z) - (y as f32 + 0.5 - cam.horizon) * z / focal).min(high);
                     let c = if tall {
                         detail.wall(hf.dirt, cell, along, at, side, level)
                     } else {
@@ -765,7 +765,7 @@ pub(crate) fn render_column(
                 ybuf = top;
             }
         }
-        if cam.z > high {
+        if cam.above(next) > high {
             let top = (row(high, next) as i32).max(0);
             if top < ybuf {
                 let c = mix_rgb(colour, fog, fog_amount(cam, z).min(1.0));

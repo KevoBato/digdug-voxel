@@ -817,10 +817,12 @@ pub fn draw(list: &[Figure], cam: &Camera, out: &mut [u32], depth: &mut [f32], w
                 let axis = usize::from(face.dir / 2);
                 let out = if face.dir % 2 == 0 { 1.0 } else { -1.0 };
                 let c = face.corners[0];
+                let part = |k: usize| fig.at[k] + (0..3).map(|a| fig.axes[a][k] * c[a]).sum::<f32>();
+                let high = cam.above((part(0) - cam.x) * f.0 + (part(1) - cam.y) * f.1);
                 let toward: f32 = (0..3)
                     .map(|k| {
                         let at = fig.at[k] + (0..3).map(|a| fig.axes[a][k] * c[a]).sum::<f32>();
-                        fig.axes[axis][k] * ([cam.x, cam.y, cam.z][k] - at)
+                        fig.axes[axis][k] * ([cam.x, cam.y, high][k] - at)
                     })
                     .sum();
                 if toward * out <= 0.0 {
@@ -838,7 +840,7 @@ pub fn draw(list: &[Figure], cam: &Camera, out: &mut [u32], depth: &mut [f32], w
                 }
                 nearest += z / 4.0;
                 let lateral = x * r.0 + y * r.1;
-                *p = (w as f32 / 2.0 + lateral * focal / z, cam.horizon + (cam.z - at(2)) * focal / z);
+                *p = (w as f32 / 2.0 + lateral * focal / z, cam.horizon + (cam.above(z) - at(2)) * focal / z);
             }
             let mut light = fig.light[face.dir as usize];
             if fig.foot > 0.0 {

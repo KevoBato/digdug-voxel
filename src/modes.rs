@@ -204,6 +204,8 @@ pub struct Heightfield {
     pub solid_rocks: bool,
     /// Finer dirt in small cubes, drawn in place of the plain surfaces.
     pub detail: Option<Box<Detail>>,
+    /// The view curves, so the card needs its surfaces in small pieces.
+    pub curved: bool,
 }
 
 /// Surface kinds that take their colour from the background picture.
@@ -234,6 +236,7 @@ impl Heightfield {
             hide_text: false,
             solid_rocks: false,
             detail: None,
+            curved: false,
         }
     }
 
@@ -448,6 +451,9 @@ impl Heightfield {
 
 // ------------------------------------------------------------------ camera
 
+/// The strongest setting of `ModeRenderer::curve`.
+pub const MAX_CURVE: u32 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     /// World position: x = screen pixel column, y = playfield row, z = up.
@@ -462,9 +468,29 @@ pub struct Camera {
     pub far: f32,
     /// Distance where haze starts.
     pub fog_start: f32,
+    /// How the ground curves down: from `bend_from` on it drops by `bend`
+    /// times the square of the distance past there.
+    pub bend: f32,
+    pub bend_from: f32,
 }
 
 impl Camera {
+    /// How high the camera is above level ground `z` away. Things that are
+    /// further down a curved world look lower by just this much.
+    pub fn above(&self, z: f32) -> f32 {
+        let past = (z - self.bend_from).max(0.0);
+        self.z + self.bend * past * past
+    }
+
+    /// Curves the world by `curve` (0 to `MAX_CURVE`), from `from` on.
+    /// `size` is how far away the camera looks: the further, the gentler.
+    fn curved(mut self, curve: u32, from: f32, size: f32) -> Self {
+        const STRENGTH: [f32; MAX_CURVE as usize + 1] = [0.0, 0.075, 0.15, 0.235];
+        self.bend = STRENGTH[curve.min(MAX_CURVE) as usize] / size;
+        self.bend_from = from;
+        self
+    }
+
     pub fn basis(&self) -> ((f32, f32), (f32, f32)) {
         let (s, c) = self.yaw.sin_cos();
         ((s, -c), (c, s))
@@ -494,6 +520,8 @@ impl Camera {
             fov,
             far: 900.0,
             fog_start: dist * 1.6,
+            bend: 0.0,
+            bend_from: 0.0,
         };
         let (f, _) = cam.basis();
         cam.x = target.0 - f.0 * dist;
@@ -707,7 +735,7 @@ fn render_column(
             } else {
                 hf.sample(sx, sy_world)
             };
-        let sy = (cam.horizon + (cam.z - hgt) * focal / z) as i32;
+        let sy = (cam.horizon + (cam.above(z) - hgt) * focal / z) as i32;
         if sy < ybuf {
             let shade = match prev {
                 Some((ph, pcx, _)) if hgt > ph + 0.01 => {
@@ -737,7 +765,7 @@ fn render_column(
                 let below = y as f32 + 0.5 - cam.horizon;
                 let hd = if hd_top && below > 0.0 {
                     // Where this pixel's ray meets the flat top, for full detail.
-                    let zp = (cam.z - hgt) * focal / below;
+                    let zp = (cam.above(z) - hgt) * focal / below;
                     hf.hd_top(cam.x + dx * zp, cam.y + dy * zp).map(|t| (t, zp))
                 } else {
                     None
@@ -748,7 +776,7 @@ fn render_column(
                         .powf(1.4);
                     mix_rgb(t, fog, ft)
                 } else if textured {
-                    let hz = cam.z - (y as f32 + 0.5 - cam.horizon) * z / focal;
+                    let hz = cam.above(z) - (y as f32 + 0.5 - cam.horizon) * z / focal;
                     let t = hf.wall_texel(cx, cy, (hf.dirt - hz) * DIRT_HEIGHT / hf.dirt);
                     mix_rgb(scale_rgb(t, shade), fog, fog_t)
                 } else {
@@ -872,8 +900,8 @@ pub fn place_billboards<'a>(
         placed.push(Billboard {
             left,
             right: left + bw * px_per_unit,
-            top: cam.horizon + (cam.z - base - bh) * px_per_unit,
-            bottom: cam.horizon + (cam.z - base) * px_per_unit,
+            top: cam.horizon + (cam.above(zf) - base - bh) * px_per_unit,
+            bottom: cam.horizon + (cam.above(zf) - base) * px_per_unit,
             near,
             distance: zf,
             fog: fog_amount(cam, zf),
@@ -982,7 +1010,7 @@ fn hose_dots(scene: &Scene, cam: &Camera, w: usize) -> Vec<HoseDot> {
         let size = if t > 0.94 { 2.6 } else { 1.3 };
         let px = focal / zf;
         let sx = w as f32 / 2.0 + (x * r.0 + y * r.1) * px;
-        let sy = cam.horizon + (cam.z - 5.0) * px;
+        let sy = cam.horizon + (cam.above(zf) - 5.0) * px;
         dots.push(HoseDot {
             x: sx,
             y: sy,
@@ -1376,6 +1404,8 @@ pub struct ModeRenderer {
     pub voxel_figures: bool,
     /// Finer dirt and rocks, soft shadows and glow (N), or the plain cubes.
     pub detailed: bool,
+    /// How much the 3D world curves down into the distance: 0 is flat.
+    pub curve: u32,
     /// Pixels at the left, top, right and bottom that a phone's notch or
     /// corners may cover; the score and map keep out of them.
     pub insets: [usize; 4],
@@ -1406,7 +1436,7 @@ pub struct Plan<'a> {
 }
 
 struct TerrainCache {
-    key: (u64, u32, usize, usize),
+    key: (u64, u32, u32, usize, usize),
     colour: Vec<u32>,
     depth: Vec<f32>,
 }
@@ -1442,6 +1472,7 @@ impl ModeRenderer {
             stances: Vec::new(),
             built: None,
             detailed: false,
+            curve: 0,
             crumbs: Crumbs::default(),
         }
     }
@@ -1644,6 +1675,7 @@ impl ModeRenderer {
         // The title screens keep their big letters as part of the 3D ground.
         let on_screen_text = scene.bg_enabled && (scene.in_game || mode != ViewMode::Voxel);
         self.hf.hide_text = on_screen_text;
+        self.hf.curved = self.curve > 0;
         let first_person = mode == ViewMode::FirstPerson;
         let chase = mode == ViewMode::ThirdPerson;
         let built = Some((scene.generation, mode));
@@ -1682,7 +1714,10 @@ impl ModeRenderer {
                 fov: 1.35,
                 far: 170.0,
                 fog_start: 10.0,
-            };
+                bend: 0.0,
+                bend_from: 0.0,
+            }
+            .curved(self.curve, 8.0, 90.0);
             let on_surface = p.1 + (FIELD_TOP as f32) < SKY_BOTTOM as f32;
             (backdrop, fog) = if on_surface || !scene.bg_enabled {
                 (Backdrop::Sky, 0x5070A0)
@@ -1710,18 +1745,19 @@ impl ModeRenderer {
                     let target = (p.0 + yaw.sin() * ahead, p.1 - yaw.cos() * ahead);
                     if is_upright(w, h) {
                         let away = (94.0 * zoom, 80.0 * zoom.powf(1.2) * rise);
-                        break 'cam upright::behind(target, yaw, away, 1.0, w, h);
+                        break 'cam upright::behind(target, yaw, away, 1.0, w, h).curved(self.curve, away.0, away.0);
                     }
                     let (dist, height) = (94.0 * zoom, 46.0 * zoom.powf(1.2) * rise);
-                    Camera::looking_at(target, yaw, dist, height, 1.1, w, h)
+                    Camera::looking_at(target, yaw, dist, height, 1.1, w, h).curved(self.curve, dist, dist)
                 }
                 VoxelCamera::Overview => {
                     self.smooth_pos = None;
                     if is_upright(w, h) {
-                        break 'cam upright::overview(self.orbit_yaw, w, h);
+                        break 'cam upright::overview(self.orbit_yaw, w, h).curved(self.curve, 900.0, 285.0);
                     }
                     let target = (W as f32 / 2.0, FIELD_ROWS as f32 * 0.62);
-                    Camera::looking_at(target, self.orbit_yaw, 520.0, 420.0, 0.72, w, h)
+                    // From the near edge of the field, so all of it curves.
+                    Camera::looking_at(target, self.orbit_yaw, 520.0, 420.0, 0.72, w, h).curved(self.curve, 410.0, 285.0)
                 }
                 VoxelCamera::Follow => {
                     let (p, _) = self.track_player(0.25);
@@ -1734,10 +1770,10 @@ impl ModeRenderer {
                     if is_upright(w, h) {
                         let zoom = upright::follow_zoom(zoom);
                         let away = (150.0 * zoom, 170.0 * zoom);
-                        break 'cam upright::behind(target, self.orbit_yaw, away, 0.85, w, h);
+                        break 'cam upright::behind(target, self.orbit_yaw, away, 0.85, w, h).curved(self.curve, away.0, away.0);
                     }
                     let (dist, height) = (120.0 * zoom, 95.0 * zoom);
-                    Camera::looking_at(target, self.orbit_yaw, dist, height, 1.0, w, h)
+                    Camera::looking_at(target, self.orbit_yaw, dist, height, 1.0, w, h).curved(self.curve, dist, dist)
                 }
             } };
             (backdrop, fog) = (Backdrop::Sky, 0x90B0D8);
@@ -1970,7 +2006,7 @@ impl ModeRenderer {
         // Keyed on the terrain itself, not the tick: walking through dug
         // tunnels leaves it unchanged, so most whole-field frames reuse it.
         let still = self.mode == ViewMode::Voxel && self.voxel_camera == VoxelCamera::Overview;
-        let key = (self.hf.fingerprint(), self.orbit_yaw.to_bits(), w, h);
+        let key = (self.hf.fingerprint(), self.orbit_yaw.to_bits(), self.curve, w, h);
         match self.terrain_cache.as_ref().filter(|c| still && c.key == key) {
             Some(c) => {
                 out[..w * h].copy_from_slice(&c.colour);
@@ -2496,6 +2532,8 @@ mod tests {
             fov: 1.35,
             far: 170.0,
             fog_start: 10.0,
+            bend: 0.0,
+            bend_from: 0.0,
         };
         let mut out = vec![0u32; VIEW3D_W * VIEW3D_H];
         let mut depth = vec![0f32; VIEW3D_W * VIEW3D_H];

@@ -275,9 +275,25 @@ uniform vec3 eye;
 uniform vec4 basis;      // forward xy, right xy
 uniform vec4 view;       // focal, horizon, width, height
 uniform vec2 clip;       // near, far
+uniform vec2 bend;       // strength, start
 out vec3 world;
 out float dist;
 flat out vec2 kind;
+// How much lower the curved world is `z` away.
+float drop(float z) {
+    float past = max(z - bend.y, 0.0);
+    return bend.x * past * past;
+}
+// The same for a place on the ground, but straight between the corners of
+// `terrain_mesh`'s pieces. Shapes cut in different places then still meet.
+float lower(vec2 p) {
+    if (bend.x == 0.0) return 0.0;
+    vec2 c = floor(p / PIECE) * PIECE;
+    vec2 t = (p - c) / PIECE;
+    float z = dot(c - eye.xy, basis.xy);
+    vec2 on = basis.xy * PIECE;
+    return mix(mix(drop(z), drop(z + on.x), t.x), mix(drop(z + on.y), drop(z + on.x + on.y), t.x), t.y);
+}
 void main() {
     float z0 = dot(pos.xy - eye.xy, basis.xy);
     // Overlap neighbours by a fiftieth of a pixel, so no seams show.
@@ -289,7 +305,7 @@ void main() {
     float a = (clip.y + clip.x) / (clip.y - clip.x);
     float b = -2.0 * clip.y * clip.x / (clip.y - clip.x);
     gl_Position = vec4(dot(rel, basis.zw) * view.x * 2.0 / view.z,
-        z * (1.0 - 2.0 * view.y / view.w) - 2.0 * (eye.z - world.z) * view.x / view.w,
+        z * (1.0 - 2.0 * view.y / view.w) - 2.0 * (eye.z + lower(pos.xy) - world.z) * view.x / view.w,
         a * z + b, z);
 }";
 
@@ -450,7 +466,13 @@ uniform vec3 eye;
 uniform vec4 basis;
 uniform vec4 view;
 uniform vec2 clip;
+uniform vec2 bend;
 flat out vec3 colour;
+// How much lower the curved world is `z` away.
+float drop(float z) {
+    float past = max(z - bend.y, 0.0);
+    return bend.x * past * past;
+}
 void main() {
     int s = int(side + 0.5);
     float light = s < 3 ? light_a[s] : light_b[s - 3];
@@ -465,7 +487,7 @@ void main() {
     float a = (clip.y + clip.x) / (clip.y - clip.x);
     float b = -2.0 * clip.y * clip.x / (clip.y - clip.x);
     gl_Position = vec4(dot(rel, basis.zw) * view.x * 2.0 / view.z,
-        z * (1.0 - 2.0 * view.y / view.w) - 2.0 * (eye.z - p.z) * view.x / view.w,
+        z * (1.0 - 2.0 * view.y / view.w) - 2.0 * (eye.z + drop(z) - p.z) * view.x / view.w,
         (a + b / near) * z, z);
 }";
 
@@ -515,6 +537,10 @@ void main() {
         colour = letter ? vec4(p.rgb, 1.0) : vec4(0.0, 0.0, 0.0, 0.55);
     }
 }";
+
+    fn terrain_vertex() -> String {
+        TERRAIN_VERTEX.replace("PIECE", &format!("{:.1}", terrain_mesh::PIECE))
+    }
 
     const FLAT: f32 = 0.0;
     const SPRITE: f32 = 1.0;
@@ -678,6 +704,8 @@ void main() {
         atlas: u32,
         /// Heights the mesh was built from, and its number of corners.
         heights: (Vec<f32>, Vec<f32>),
+        /// They were split up for a curved view.
+        curved: bool,
         corners: i32,
         /// The plain dirt may have changed since it was last drawn.
         plain_stale: bool,
@@ -787,7 +815,7 @@ void main() {
                     .replace("FIELD_H", &FIELD_ROWS.to_string())
                     .replace("FIELD_Y", &format!("{FIELD_TOP}.0"))
             };
-            let terrain = program(&gl, TERRAIN_VERTEX, &field(TERRAIN_FRAGMENT), &[3, 3, 2])?;
+            let terrain = program(&gl, &terrain_vertex(), &field(TERRAIN_FRAGMENT), &[3, 3, 2])?;
             let flat = program(&gl, FLAT_VERTEX, FLAT_FRAGMENT, &[3, 2, 4, 1])?;
             let vertex = FIGURE_VERTEX.replace("FOOT", &format!("{:.1}", crate::figures::FOOT));
             let figure = link(&gl, &vertex, FIGURE_FRAGMENT)?;
@@ -828,6 +856,7 @@ void main() {
                 picture,
                 atlas,
                 heights: (Vec::new(), Vec::new()),
+                curved: false,
                 corners: 0,
                 plain_stale: true,
                 pack_kept: None,
@@ -865,6 +894,15 @@ void main() {
             // each call, and texture sizes are checked in `upload`.
             unsafe {
                 self.start((plan.width, plan.height));
+                if self.curved != hf.curved {
+                    // Every shape has to be cut up differently.
+                    self.curved = hf.curved;
+                    self.heights = (Vec::new(), Vec::new());
+                    self.plain_stale = true;
+                    if let Some(fine) = &mut self.fine {
+                        fine.id = 0;
+                    }
+                }
                 let detail = hf.detail.as_deref().filter(|_| self.prepare_fine());
                 if let Some(detail) = detail {
                     self.load_fine(hf, detail);
@@ -899,6 +937,7 @@ void main() {
                 (gl.glUniform4f)(at(c"basis"), f.0, f.1, r.0, r.1);
                 (gl.glUniform4f)(at(c"view"), cam.focal(plan.width), cam.horizon, size[0], size[1]);
                 (gl.glUniform2f)(at(c"clip"), clip[0], clip[1]);
+                (gl.glUniform2f)(at(c"bend"), cam.bend, cam.bend_from);
                 (gl.glUniform2f)(at(c"haze"), cam.fog_start, cam.far);
                 let fog = rgba(plan.fog, 1.0);
                 (gl.glUniform3f)(at(c"fog"), fog[0], fog[1], fog[2]);
@@ -1028,7 +1067,7 @@ void main() {
             ] {
                 fragment = fragment.replace(name, &value);
             }
-            let program = match link(&self.gl, TERRAIN_VERTEX, &fragment) {
+            let program = match link(&self.gl, &terrain_vertex(), &fragment) {
                 Ok(id) => id,
                 Err(e) => {
                     eprintln!("digdug: drawing plain dirt: {e}");
@@ -1284,6 +1323,7 @@ void main() {
             (gl.glUniform4f)(at(c"basis"), f.0, f.1, r.0, r.1);
             (gl.glUniform4f)(at(c"view"), plan.cam.focal(plan.width), plan.cam.horizon, w, h);
             (gl.glUniform2f)(at(c"clip"), clip[0], clip[1]);
+            (gl.glUniform2f)(at(c"bend"), plan.cam.bend, plan.cam.bend_from);
             (gl.glUniform1f)(at(c"lead"), figure.lead);
             (gl.glUniform1f)(at(c"foot"), figure.foot);
             (gl.glUniform3f)(at(c"tint"), figure.tint[0], figure.tint[1], figure.tint[2]);
@@ -1292,14 +1332,17 @@ void main() {
             (gl.glUniform4f)(at(c"fog"), fog[0], fog[1], fog[2], fog[3]);
             (gl.glBindVertexArray)(shape.buffers.vao);
             // Faces that all look away from the eye needn't be sent.
-            let eye = [plan.cam.x, plan.cam.y, plan.cam.z];
+            let (dx, dy) = (figure.at[0] - plan.cam.x, figure.at[1] - plan.cam.y);
+            let eye = [plan.cam.x, plan.cam.y, plan.cam.above(dx * f.0 + dy * f.1)];
+            // Loose shapes lie all over, each part with a drop of its own.
+            let any = figure.loose.is_some() && plan.cam.bend > 0.0;
             for dir in 0..6 {
                 let axis = figure.axes[dir / 2];
                 let along: f32 = (0..3).map(|k| (eye[k] - figure.at[k]) * axis[k]).sum();
                 let along = along / axis.iter().map(|v| v * v).sum::<f32>().max(1e-9);
                 let seen = if dir % 2 == 0 { along > shape.edges[dir] } else { along < shape.edges[dir] };
                 let (start, end) = (shape.starts[dir], shape.starts[dir + 1]);
-                if seen && end > start {
+                if (seen || any) && end > start {
                     glDrawArrays(GL_TRIANGLES, start, end - start);
                 }
             }

@@ -1,6 +1,6 @@
 //! The in-game menu: opened over any view with Esc or a controller's menu
 //! button, it pauses the game and changes `Settings`.
-use crate::modes::{Overlay, ViewMode, VoxelCamera, Zoom};
+use crate::modes::{Overlay, ViewMode, VoxelCamera, Zoom, MAX_CURVE};
 use crate::settings::{Settings, DIFFICULTIES, FRAME_RATES, LIVES, MAX_VOLUME};
 
 /// Menu keys, as held bits.
@@ -65,6 +65,7 @@ pub enum Item {
     Zoom,
     Figures,
     Detail,
+    Curve,
     Map,
     FullScreen,
     FrameRate,
@@ -114,7 +115,7 @@ impl Page {
                 Open(Page::Game),
                 Open(Page::Controls),
             ],
-            Self::Picture if touch => &[View, Camera, Zoom, Figures, Detail, Map, ShowFps, Back],
+            Self::Picture if touch => &[View, Camera, Zoom, Figures, Detail, Curve, Map, ShowFps, Back],
             Self::Main => &[
                 Resume,
                 NewGame(1),
@@ -126,7 +127,7 @@ impl Page {
                 Open(Page::Controls),
                 Quit,
             ],
-            Self::Picture => &[View, Camera, Zoom, Figures, Detail, Map, FullScreen, FrameRate, ShowFps, Back],
+            Self::Picture => &[View, Camera, Zoom, Figures, Detail, Curve, Map, FullScreen, FrameRate, ShowFps, Back],
             Self::Game => &[Lives, Difficulty, Back],
             Self::Controls => &[TurnControls, DeadZone, Back],
         }
@@ -172,6 +173,7 @@ impl Item {
             Self::Zoom => "ZOOM OUT",
             Self::Figures => "CHARACTERS",
             Self::Detail => "DIRT AND ROCKS",
+            Self::Curve => "V-CURVE",
             Self::Map => "SMALL MAP",
             Self::FullScreen => "FULL SCREEN",
             Self::FrameRate => "FRAME RATE LIMIT",
@@ -195,6 +197,8 @@ impl Item {
             Self::Zoom => s.zoom().map_or("-".into(), |z| format!("{:.0}%", z * 100.0)),
             Self::Figures => if s.figures { "3D" } else { "FLAT" }.into(),
             Self::Detail => if s.detail { "DETAILED" } else { "PLAIN" }.into(),
+            Self::Curve if s.curve == 0 => "OFF".into(),
+            Self::Curve => s.curve.to_string(),
             Self::Map => on(s.map),
             Self::FullScreen => on(s.fullscreen),
             Self::FrameRate if s.fps == 0 => "NONE".into(),
@@ -229,6 +233,7 @@ impl Item {
             }
             Self::Figures => s.figures = !s.figures,
             Self::Detail => s.detail = !s.detail,
+            Self::Curve => s.curve = step(s.curve as usize, MAX_CURVE as usize + 1) as u32,
             Self::Map => s.map = !s.map,
             Self::FullScreen => s.fullscreen = !s.fullscreen,
             Self::FrameRate => {
@@ -280,7 +285,7 @@ impl Menu {
     }
 
     fn line_height(&self) -> i32 {
-        if self.touch { 18 } else { 14 }
+        if self.touch { 17 } else { 13 }
     }
 
     /// Handles a tap at `x`, `y` on a `w` by `h` screen. A tap on a line
@@ -608,7 +613,7 @@ mod tests {
                     let mut m = Menu { page: Some(page), ..Menu::for_touch() };
                     let mut s = Settings { view: ViewMode::ThirdPerson, volume: 5, ..Settings::default() };
                     let before = s.clone();
-                    let y = top + (FIRST_LINE + row as i32 * 18 + 4) * k;
+                    let y = top + (FIRST_LINE + row as i32 * 17 + 4) * k;
                     // The lines and what is under them must not touch.
                     assert!(y + 4 * k < top + (ROWS * 8 - 32) * k);
                     let right = left + (COLS - 2) * 8 * k;

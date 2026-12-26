@@ -31,7 +31,7 @@ impl Shade {
                         return [0.0, 0.0, w as f32, h as f32];
                     }
                     let sx = w as f32 / 2.0 + (dx * rx + dy * ry) * focal / z;
-                    let sy = cam.horizon + (cam.z - up) * focal / z;
+                    let sy = cam.horizon + (cam.above(z) - up) * focal / z;
                     r = [r[0].min(sx), r[1].min(sy), r[2].max(sx), r[3].max(sy)];
                 }
             }
@@ -148,7 +148,7 @@ impl Lights {
                                     continue;
                                 }
                                 let down = (y as f32 + 0.5 - cam.horizon) * z / focal;
-                                let light = here.at([cam.x + wx * z, cam.y + wy * z, cam.z - down], dirt);
+                                let light = here.at([cam.x + wx * z, cam.y + wy * z, cam.above(z) - down], dirt);
                                 if light == [1.0; 3] {
                                     continue;
                                 }

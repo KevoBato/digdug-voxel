@@ -17,6 +17,31 @@ pub const SPECKLED: f32 = 2.0;
 /// How far the world carries on past the field, beyond any camera's reach.
 const EDGE: i32 = 2600;
 
+/// Side of the pieces a curved world is made of, in world units. Straight
+/// pieces this small stay within a hundredth of a unit of the curve.
+pub const PIECE: f32 = 4.0;
+
+/// Where to cut a side from `a` to `b` for a curved world: always at the same
+/// places in the world, so that neighbours meet. Pieces grow far outside.
+fn cuts(a: f32, b: f32, out: &mut Vec<f32>) {
+    out.clear();
+    out.push(a);
+    let mut at = a;
+    loop {
+        let size = match at.max(-at - PIECE) {
+            far if far >= 1024.0 => 128.0,
+            far if far >= 256.0 => 16.0,
+            _ => PIECE,
+        };
+        at = ((at / size).floor() + 1.0) * size;
+        if at >= b {
+            break;
+        }
+        out.push(at);
+    }
+    out.push(b);
+}
+
 /// Height of any cell, including the mirrored earth beyond the field.
 fn height(hf: &Heightfield, x: i32, y: i32) -> f32 {
     if y < 0 {
@@ -36,12 +61,50 @@ struct Mesh<'a> {
     out: Vec<f32>,
     /// Four corners to a piece, rather than six.
     shared: bool,
+    /// Room to work in, for `quad`.
+    cuts: [Vec<f32>; 2],
 }
 
 impl Mesh<'_> {
     /// Two triangles from corners given as (position, outward direction). The
     /// shader nudges corners outward by a sliver of a pixel to close seams.
     fn quad(&mut self, corners: [([f32; 3], [f32; 3]); 4], kind: f32, owner: i32) {
+        if !self.hf.curved {
+            return self.piece(corners, kind, owner);
+        }
+        // Corner 1 is along one side from corner 0, and corner 2 along the
+        // other. A wall's upright side needs no cuts: it stays straight.
+        let (first, last) = (corners[0].0, corners[3].0);
+        let along = |from: usize, to: usize| (0..2).find(|k| corners[from].0[*k] != corners[to].0[*k]);
+        let (mut us, mut vs) = (std::mem::take(&mut self.cuts[0]), std::mem::take(&mut self.cuts[1]));
+        let (u, v) = (along(0, 1), along(0, 2));
+        for (axis, list) in [(u, &mut us), (v, &mut vs)] {
+            match axis {
+                Some(k) => cuts(first[k], last[k], list),
+                None => {
+                    list.clear();
+                    list.extend([0.0, 1.0]);
+                }
+            }
+        }
+        for b in vs.windows(2) {
+            for a in us.windows(2) {
+                let mut part = corners;
+                for (i, (p, _)) in part.iter_mut().enumerate() {
+                    if let Some(k) = u {
+                        p[k] = a[i % 2];
+                    }
+                    if let Some(k) = v {
+                        p[k] = b[i / 2];
+                    }
+                }
+                self.piece(part, kind, owner);
+            }
+        }
+        self.cuts = [us, vs];
+    }
+
+    fn piece(&mut self, corners: [([f32; 3], [f32; 3]); 4], kind: f32, owner: i32) {
         let order: &[usize] = if self.shared { &[0, 1, 2, 3] } else { &[0, 1, 2, 2, 1, 3] };
         for &i in order {
             let (p, d) = corners[i];
@@ -134,7 +197,7 @@ impl Mesh<'_> {
 
 /// Builds the whole world as triangles, `FLOATS` numbers per corner.
 pub fn build(hf: &Heightfield) -> Vec<f32> {
-    let mut m = Mesh { hf, out: Vec::new(), shared: false };
+    let mut m = Mesh { hf, out: Vec::new(), shared: false, cuts: Default::default() };
     let (w, rows) = (W as i32, FIELD_ROWS as i32);
     // Tops: runs of equal height along a row, joined with the row above.
     let mut open: Vec<(i32, i32, i32, f32)> = Vec::new();
@@ -185,7 +248,7 @@ pub fn build_fine(detail: &Detail, hf: &Heightfield, chunk: usize, far: bool) ->
             hf.outside_height[(y as usize / D).min(FIELD_ROWS - 1) * W]
         }
     };
-    let mut m = Mesh { hf, out: Vec::new(), shared: true };
+    let mut m = Mesh { hf, out: Vec::new(), shared: true, cuts: Default::default() };
     let unit = 1.0 / D as f32;
     // Tops, joined up as in `build`.
     let mut open: Vec<(i32, i32, i32, f32)> = Vec::new();
@@ -248,7 +311,7 @@ pub fn build_fine(detail: &Detail, hf: &Heightfield, chunk: usize, far: bool) ->
 
 /// The earth beyond the field, for the detailed dirt.
 pub fn build_beyond(hf: &Heightfield) -> Vec<f32> {
-    let mut m = Mesh { hf, out: Vec::new(), shared: true };
+    let mut m = Mesh { hf, out: Vec::new(), shared: true, cuts: Default::default() };
     m.beyond(D as i32);
     m.out
 }
@@ -324,6 +387,34 @@ mod tests {
             let pieces = mesh.len() / FLOATS / 4;
             println!("{pieces} pieces");
             assert!(pieces < if far { 60_000 } else { 160_000 }, "{pieces}");
+        }
+    }
+
+    #[test]
+    fn a_curved_world_is_the_same_one_in_small_pieces() {
+        let mut hf = Heightfield::new();
+        hf.build(&crate::scene::synthetic_scene(), false, 6.0);
+        hf.detail = Some(Box::default());
+        hf.refine();
+        let fine = |hf: &Heightfield| -> Vec<f32> {
+            let detail = hf.detail.as_ref().unwrap();
+            (0..CHUNKS_X * CHUNKS_Y).flat_map(|c| build_fine(detail, hf, c, false)).collect()
+        };
+        let flat = (areas(&build(&hf), 6), areas(&fine(&hf), 4));
+        hf.curved = true;
+        let (plain, detailed) = (build(&hf), fine(&hf));
+        let curved = (areas(&plain, 6), areas(&detailed, 4));
+        for (a, b) in [(flat.0, curved.0), (flat.1, curved.1)] {
+            assert!((a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < a.1 * 1e-3, "{a:?} {b:?}");
+        }
+        for (mesh, corners) in [(plain, 6), (detailed, 4), (build_beyond(&hf), 4)] {
+            assert!(mesh.len() / FLOATS / corners < 200_000, "{}", mesh.len() / FLOATS / corners);
+            for q in mesh.chunks(FLOATS * corners) {
+                let at = |i: usize, k: usize| q[i * FLOATS + k];
+                if (0..corners).all(|i| at(i, 0).abs() <= 256.0 && at(i, 1).abs() <= 256.0) {
+                    assert!((0..2).all(|k| (at(0, k) - at(1, k)).abs() <= PIECE && (at(0, k) - at(2, k)).abs() <= PIECE));
+                }
+            }
         }
     }
 
