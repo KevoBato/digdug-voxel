@@ -1,3 +1,4 @@
+pub mod native;
 pub mod audio;
 pub mod boulder;
 pub mod crumbs;
