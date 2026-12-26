@@ -64,7 +64,7 @@ In first and third person, directions are as seen from the camera. A push
 turns Dig Dug once and he walks on while it is held. He turns only at grid
 lines, so a tap is remembered and he turns at the next one; pumping calls it
 off. In third person, Down walks him toward the camera, which swings behind
-him when it is let go. With the fixed camera nothing swings: it always looks
+him when it is let go. With the fixed camera, the default, nothing swings: it always looks
 up the arcade screen, so left is left and rocks fall down the picture.
 
 ## How it works

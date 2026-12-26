@@ -39,6 +39,7 @@ pub struct Settings {
     /// Finer dirt and rocks, soft shadows and glow in the 3D views.
     pub detail: bool,
     pub map: bool,
+    /// The third-person camera turns to stay behind Dig Dug.
     pub turn_controls: bool,
     pub fullscreen: bool,
     /// Frames per second, 0 for unlimited.
@@ -62,7 +63,7 @@ impl Default for Settings {
             figures: true,
             detail: true,
             map: true,
-            turn_controls: true,
+            turn_controls: false,
             fullscreen: false,
             fps: 0,
             show_fps: false,
@@ -111,7 +112,9 @@ impl Settings {
                 "figures" => s.figures = on(s.figures),
                 "detail" => s.detail = on(s.detail),
                 "map" => s.map = on(s.map),
-                "turn_controls" => s.turn_controls = on(s.turn_controls),
+                // Files from before the fixed camera say `turn_controls`,
+                // which is left out so that they start with it.
+                "camera_behind" => s.turn_controls = on(s.turn_controls),
                 "fullscreen" => s.fullscreen = on(s.fullscreen),
                 "fps" => s.fps = number(s.fps, 1000),
                 "show_fps" => s.show_fps = on(s.show_fps),
@@ -139,7 +142,7 @@ impl Settings {
             ("figures", on(self.figures).into()),
             ("detail", on(self.detail).into()),
             ("map", on(self.map).into()),
-            ("turn_controls", on(self.turn_controls).into()),
+            ("camera_behind", on(self.turn_controls).into()),
             ("fullscreen", on(self.fullscreen).into()),
             ("fps", self.fps.to_string()),
             ("show_fps", on(self.show_fps).into()),
@@ -236,6 +239,12 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
+    }
+
+    #[test]
+    fn older_files_start_with_the_fixed_camera() {
+        assert!(!Settings::parse("turn_controls = on").turn_controls);
+        assert!(Settings::parse("camera_behind = on").turn_controls);
     }
 
     #[test]
