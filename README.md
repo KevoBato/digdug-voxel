@@ -71,7 +71,7 @@ for you.
 | **`M`** | Show or hide the small map in the 3D views |
 | **`V`** | 3D or flat characters |
 | **`N`** | Detailed or plain dirt and rocks in the 3D views, with soft shadows and glow |
-| **`T`** | First- and third-person steering: turn left and right, or move in map directions |
+| **`T`** | Third-person camera: behind Dig Dug, or fixed so rocks fall down the screen |
 | **`Tab`** | Show or hide the hardware and memory inspector (classic view, in a window) |
 | **`F10`** | Show or hide the frame rate |
 | **`F11`** | Full screen |
@@ -96,7 +96,7 @@ In the menu, **A** chooses and **B** goes back.
 
 ### The menu
 
-The menu also sets the volume, picture, frame rate limit, lives, difficulty, 3D steering and stick dead
+The menu also sets the volume, picture, frame rate limit, lives, difficulty, third-person camera and stick dead
 zone. Lives and difficulty change with the next new game. Settings are kept in `digdug-settings.txt`,
 which on Linux is in `~/.local/share/digdug-voxel`.
 

@@ -178,7 +178,7 @@ impl Item {
             Self::ShowFps => "SHOW FRAME RATE",
             Self::Lives => "LIVES",
             Self::Difficulty => "DIFFICULTY",
-            Self::TurnControls => "3D STEERING",
+            Self::TurnControls => "3RD PERSON",
             Self::DeadZone => "STICK DEAD ZONE",
             Self::Back => "BACK",
         }
@@ -202,7 +202,7 @@ impl Item {
             Self::ShowFps => on(s.show_fps),
             Self::Lives => LIVES[s.lives].0.to_string(),
             Self::Difficulty => DIFFICULTIES[s.difficulty].0.into(),
-            Self::TurnControls => if s.turn_controls { "TURN" } else { "MAP DIRECTIONS" }.into(),
+            Self::TurnControls => if s.turn_controls { "BEHIND HIM" } else { "FIXED" }.into(),
             Self::DeadZone => format!("{}%", s.dead_zone),
             _ => return None,
         })

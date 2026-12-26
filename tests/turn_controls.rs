@@ -1,7 +1,7 @@
 //! First- and third-person steering against the real game, which turns Dig
 //! Dug only at grid lines.
 use digdug_re::hardware::*;
-use digdug_re::modes::RelativeControls;
+use digdug_re::modes::{RelativeControls, Steering};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
 use std::path::Path;
@@ -51,7 +51,7 @@ impl Game {
         let mut turns = 0;
         for _ in 0..ticks {
             let before = self.facing();
-            let buttons = self.steering.joystick(true, Some(before), held, false);
+            let buttons = self.steering.joystick(Steering::Behind, Some(before), held, false);
             self.tick(buttons);
             turns += usize::from(self.facing() != before);
         }
@@ -77,10 +77,19 @@ fn every_tap_makes_one_turn_wherever_dig_dug_is() {
 
 #[test]
 #[ignore = "requires user-supplied Dig Dug Rev 2 ROMs; run with --include-ignored"]
-fn a_held_stick_follows_the_view() {
+fn a_held_stick_turns_once() {
+    for way in [RIGHT, LEFT, BACK] {
+        assert_eq!(Game::start().hold(way, 150), 1);
+    }
+}
+
+#[test]
+#[ignore = "requires user-supplied Dig Dug Rev 2 ROMs; run with --include-ignored"]
+fn back_then_on_comes_home_without_swinging_the_camera() {
     let mut game = Game::start();
-    assert_eq!(game.hold(RIGHT, 40), 1, "a slow release is still one turn");
-    assert!(game.hold(RIGHT, 160) >= 2, "held on, it keeps turning");
-    game.hold(NONE, 50);
-    assert_eq!(game.hold(BACK, 100), 1, "turning around happens once");
+    let start = game.facing();
+    game.hold(BACK, 60);
+    assert_eq!((game.facing(), game.steering.view()), ((start + 4) & 6, Some(start)));
+    game.hold(FORWARD, 60);
+    assert_eq!((game.facing(), game.steering.view()), (start, None));
 }

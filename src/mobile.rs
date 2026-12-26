@@ -285,14 +285,15 @@ impl Game {
 
     fn run_ticks(&mut self, pad: &PadState, dt: f32) {
         let (ways, fire) = self.controls(pad);
-        let turns = self.renderer.mode.turns_with_player() && self.renderer.relative_controls;
+        let steering = self.renderer.steering();
         // The open menu pauses the game; its share of time is dropped.
         let due = self.pace.ticks(f64::from(dt));
         let ticks = if self.menu.is_open() { 0 } else { due };
         for _ in 0..ticks {
             // Read every tick, as each one can turn Dig Dug.
             let facing = self.scene.player.map(|p| p.facing);
-            let way = self.relative.joystick(turns, facing, ways, fire);
+            let way = self.relative.joystick(steering, facing, ways, fire);
+            self.renderer.keep_view = self.relative.view();
             self.machine.bus.buttons = way | if fire { INPUT_FIRE } else { 0 };
             if let Some(start) = self.starter.as_mut() {
                 match start.step(self.machine.bus.namco_credit, playing(&self.machine)) {

@@ -61,11 +61,6 @@ impl ViewMode {
         matches!(self, Self::Voxel | Self::FirstPerson | Self::ThirdPerson)
     }
 
-    /// Views that turn with Dig Dug, where turn-style controls make sense.
-    pub fn turns_with_player(self) -> bool {
-        matches!(self, Self::FirstPerson | Self::ThirdPerson)
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Classic => "Classic",
@@ -1356,6 +1351,8 @@ pub struct ModeRenderer {
     /// on an upright one.
     pub fullscreen: bool,
     pub relative_controls: bool,
+    /// See `RelativeControls::view`.
+    pub keep_view: Option<u8>,
     hf: Heightfield,
     depth: Vec<f32>,
     scratch: Vec<u32>,
@@ -1425,6 +1422,7 @@ impl ModeRenderer {
             show_hud: true,
             fullscreen: false,
             relative_controls: true,
+            keep_view: None,
             hf: Heightfield::new(),
             depth: Vec::new(),
             scratch: Vec::new(),
@@ -1565,11 +1563,24 @@ impl ModeRenderer {
         }
     }
 
-    /// Eases the camera's heading toward the way Dig Dug faces.
+    /// How the stick is read in this view.
+    pub fn steering(&self) -> Steering {
+        match self.mode {
+            ViewMode::FirstPerson => Steering::Eyes,
+            ViewMode::ThirdPerson if self.relative_controls => Steering::Behind,
+            _ => Steering::Screen,
+        }
+    }
+
+    /// Eases the camera's heading toward the way Dig Dug faces, or the way
+    /// it should look instead.
     fn track_yaw(&mut self, scene: &Scene, jumped: bool, rate: f32) -> f32 {
-        let target = scene
-            .player
-            .map_or(self.smooth_yaw, |pl| yaw_for_facing(pl.facing));
+        let target = match self.steering() {
+            // Up the arcade screen, so that rocks fall down this one.
+            Steering::Screen => 0.0,
+            Steering::Behind if self.keep_view.is_some() => yaw_for_facing(self.keep_view.unwrap_or(0)),
+            _ => scene.player.map_or(self.smooth_yaw, |pl| yaw_for_facing(pl.facing)),
+        };
         self.smooth_yaw = if jumped {
             target
         } else {
@@ -1693,13 +1704,15 @@ impl ModeRenderer {
                     let zoom = self.chase_zoom.step(self.frame_dt);
                     // Look a little ahead of him, and from higher up as
                     // the camera pulls away.
-                    let ahead = 14.0 * zoom;
+                    let fixed = self.steering() == Steering::Screen;
+                    // A camera that never turns has to show all sides of him.
+                    let (ahead, rise) = if fixed { (3.0 * zoom, 1.6) } else { (14.0 * zoom, 1.0) };
                     let target = (p.0 + yaw.sin() * ahead, p.1 - yaw.cos() * ahead);
                     if is_upright(w, h) {
-                        let away = (94.0 * zoom, 80.0 * zoom.powf(1.2));
+                        let away = (94.0 * zoom, 80.0 * zoom.powf(1.2) * rise);
                         break 'cam upright::behind(target, yaw, away, 1.0, w, h);
                     }
-                    let (dist, height) = (94.0 * zoom, 46.0 * zoom.powf(1.2));
+                    let (dist, height) = (94.0 * zoom, 46.0 * zoom.powf(1.2) * rise);
                     Camera::looking_at(target, yaw, dist, height, 1.1, w, h)
                 }
                 VoxelCamera::Overview => {
@@ -1997,36 +2010,37 @@ impl ModeRenderer {
 
 // ------------------------------------------------------- relative controls
 
-/// A turn asked for but perhaps not made yet.
+/// A turn the player asked for and the way it leads.
 #[derive(Clone, Copy)]
 struct Turn {
-    /// Quarter turns to the right: 1 right, 2 around, 3 left.
+    /// Quarter turns to the right: 0 on, 1 right, 2 back, 3 left.
     steps: u8,
     from: u8,
     to: u8,
-    /// Ticks since the key was let go, or since the turn if it is still held.
+    /// Ticks since the key was let go.
     age: u32,
 }
 
-/// Turns "forward / back / turn left / turn right" into the arcade's four
-/// screen directions, based on the way Dig Dug is facing. Runs once per tick.
+/// Turns "on / back / left / right", as seen from the camera, into the
+/// arcade's four screen directions. Runs once per tick.
 ///
-/// The game turns only at grid lines, which can be half a second apart, so a
-/// turn is remembered after its key is let go and made at the next line. A
-/// key still held after the turn is read again from the new view: left and
-/// right keep turning, back only turns around once.
+/// A push is read once, when it is made: Dig Dug turns that way and walks on
+/// for as long as it is held, while the camera swings behind him. The game
+/// turns only at grid lines, which can be half a second apart, so a turn is
+/// remembered after its key is let go and made at the next line.
+///
+/// In third person, back walks him toward the camera, which stays where it
+/// is until the key is let go. `view` is the way it looks meanwhile.
 #[derive(Default)]
 pub struct RelativeControls {
     turn: Option<Turn>,
-    prev: [bool; 3],
+    prev: [bool; 4],
+    view: Option<u8>,
 }
 
 /// Longest wait for a grid line after the key is let go; digging from one to
 /// the next takes about 33 ticks.
 const TURN_WAIT: u32 = 45;
-/// Ticks a held key walks straight on before it turns again: long enough to
-/// pass one grid line, so letting go late does not turn twice.
-const TURN_AGAIN: u32 = 45;
 
 pub fn input_for_facing(facing: u8) -> u8 {
     match facing & 0x07 {
@@ -2038,12 +2052,11 @@ pub fn input_for_facing(facing: u8) -> u8 {
 }
 
 impl RelativeControls {
-    /// The cabinet's joystick for one tick. `held` is up, down, left, right;
-    /// `turns` says whether they are read from Dig Dug's point of view.
-    pub fn joystick(&mut self, turns: bool, facing: Option<u8>, held: [bool; 4], fire: bool) -> u8 {
+    /// The cabinet's joystick for one tick. `held` is up, down, left, right.
+    pub fn joystick(&mut self, steering: Steering, facing: Option<u8>, held: [bool; 4], fire: bool) -> u8 {
         let [up, down, left, right] = held;
         match facing {
-            Some(facing) if turns => self.map(facing, held, fire),
+            Some(facing) if steering != Steering::Screen => self.map(steering, facing, held, fire),
             _ => {
                 *self = Self::default();
                 match () {
@@ -2057,26 +2070,37 @@ impl RelativeControls {
         }
     }
 
-    fn map(&mut self, facing: u8, [forward, back, left, right]: [bool; 4], fire: bool) -> u8 {
-        let facing = facing & 0x06;
-        let begin = |steps: u8| Turn { steps, from: facing, to: (facing + steps * 2) & 0x06, age: 0 };
-        let keys = [(left, 3), (right, 1), (back, 2)];
-        let held = |steps: u8| keys.iter().any(|k| k.0 && k.1 == steps);
+    /// The facing the camera should keep looking along, if not Dig Dug's.
+    pub fn view(&self) -> Option<u8> {
+        self.view
+    }
 
+    fn map(&mut self, steering: Steering, facing: u8, held: [bool; 4], fire: bool) -> u8 {
+        let facing = facing & 0x06;
+        let view = self.view.unwrap_or(facing);
+        let begin = |steps: u8, view: u8| Turn { steps, from: facing, to: (view + steps * 2) & 0x06, age: 0 };
+        let [forward, back, left, right] = held;
+        let keys = [(left, 3), (right, 1), (back, 2), (forward, 0)];
+        let is_held = |steps: u8| keys.iter().any(|k| k.0 && k.1 == steps);
+
+        let now = keys.map(|k| k.0);
         let pressed = keys.iter().zip(self.prev).find(|(key, before)| key.0 && !before);
-        self.prev = [left, right, back];
+        self.prev = now;
         if let Some((key, _)) = pressed {
-            self.turn = Some(begin(key.1));
+            // On is already the way he goes, unless he is walking back.
+            if key.1 != 0 || view != facing {
+                self.turn = Some(begin(key.1, view));
+            }
         }
         self.turn = self.turn.and_then(|mut turn| {
-            let still = held(turn.steps);
+            let still = is_held(turn.steps);
             turn.age += 1;
             if facing == turn.to {
-                let again = turn.steps != 2 && turn.age > TURN_AGAIN;
-                still.then(|| if again { begin(turn.steps) } else { turn })
+                still.then_some(turn)
             } else if facing != turn.from {
                 // The game turned him itself, as it does when a round starts.
-                still.then(|| begin(turn.steps))
+                self.view = None;
+                still.then(|| begin(turn.steps, facing))
             } else if still {
                 Some(Turn { age: 0, ..turn })
             } else {
@@ -2086,14 +2110,32 @@ impl RelativeControls {
             }
         });
         if self.turn.is_none() {
-            self.turn = keys.iter().find(|k| k.0).map(|k| begin(k.1));
+            let view = self.view.unwrap_or(facing);
+            self.turn = keys[..3].iter().find(|k| k.0).map(|k| begin(k.1, view));
         }
+        // The camera waits while he walks back and until the next turn is made.
+        self.view = self.turn.filter(|t| {
+            let waits = t.steps == 2 || self.view.is_some() && facing != t.to;
+            steering == Steering::Behind && waits
+        })
+        .map(|t| (t.to + 8 - t.steps * 2) & 0x06);
         match self.turn {
             Some(turn) => input_for_facing(turn.to),
             None if forward => input_for_facing(facing),
             None => 0,
         }
     }
+}
+
+/// How the stick's directions are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Steering {
+    /// As on the arcade screen, which is also how a fixed camera sees them.
+    Screen,
+    /// From Dig Dug's eyes.
+    Eyes,
+    /// From a camera that follows behind him.
+    Behind,
 }
 
 #[cfg(test)]
@@ -2107,8 +2149,10 @@ mod tests {
     const LEFT: [bool; 4] = [false, false, true, false];
     const RIGHT: [bool; 4] = [false, false, false, true];
 
+    const BOTH: [Steering; 2] = [Steering::Eyes, Steering::Behind];
+
     #[test]
-    fn turns_are_read_from_dig_dugs_point_of_view() {
+    fn pushes_are_read_from_the_camera() {
         for (facing, held, want) in [
             (4, LEFT, INPUT_RIGHT),
             (4, RIGHT, INPUT_LEFT),
@@ -2117,53 +2161,98 @@ mod tests {
             (6, RIGHT, INPUT_UP),
             (2, LEFT, INPUT_UP),
         ] {
-            let mut rc = RelativeControls::default();
-            assert_eq!(rc.joystick(true, Some(facing), held, false), want);
+            for steering in BOTH {
+                let mut rc = RelativeControls::default();
+                assert_eq!(rc.joystick(steering, Some(facing), held, false), want);
+            }
         }
         let mut rc = RelativeControls::default();
-        assert_eq!(rc.joystick(false, Some(4), LEFT, false), INPUT_LEFT);
-        assert_eq!(rc.joystick(true, None, LEFT, false), INPUT_LEFT);
+        assert_eq!(rc.joystick(Steering::Screen, Some(4), LEFT, false), INPUT_LEFT);
+        assert_eq!(rc.joystick(Steering::Behind, None, LEFT, false), INPUT_LEFT);
     }
 
     #[test]
     fn a_tapped_turn_waits_for_the_next_grid_line() {
-        for then in [NONE, FORWARD] {
+        for (steering, then) in BOTH.into_iter().flat_map(|s| [(s, NONE), (s, FORWARD)]) {
             let mut rc = RelativeControls::default();
-            rc.map(4, LEFT, false);
+            rc.map(steering, 4, LEFT, false);
             for _ in 0..35 {
-                assert_eq!(rc.map(4, then, false), INPUT_RIGHT);
+                assert_eq!(rc.map(steering, 4, then, false), INPUT_RIGHT);
             }
             let after = if then == FORWARD { INPUT_RIGHT } else { 0 };
-            assert_eq!(rc.map(2, then, false), after);
+            assert_eq!(rc.map(steering, 2, then, false), after);
         }
         // It is given up if he cannot get there, or starts pumping.
         let mut rc = RelativeControls::default();
-        rc.map(4, LEFT, false);
-        assert_eq!((0..60).map(|_| rc.map(4, NONE, false)).last(), Some(0));
-        rc.map(4, LEFT, false);
-        assert_eq!(rc.map(4, NONE, true), 0);
-        assert_eq!(rc.map(4, NONE, false), 0);
+        rc.map(Steering::Eyes, 4, LEFT, false);
+        assert_eq!((0..60).map(|_| rc.map(Steering::Eyes, 4, NONE, false)).last(), Some(0));
+        rc.map(Steering::Eyes, 4, LEFT, false);
+        assert_eq!(rc.map(Steering::Eyes, 4, NONE, true), 0);
+        assert_eq!(rc.map(Steering::Eyes, 4, NONE, false), 0);
     }
 
     #[test]
-    fn a_held_turn_is_read_again_from_the_new_view() {
-        let mut rc = RelativeControls::default();
-        assert_eq!(rc.map(0, RIGHT, false), INPUT_RIGHT);
-        for _ in 0..TURN_AGAIN {
-            assert_eq!(rc.map(2, RIGHT, false), INPUT_RIGHT);
+    fn a_held_push_turns_once_and_walks_on() {
+        for steering in BOTH {
+            for (held, facing, want) in [(RIGHT, 2, INPUT_RIGHT), (LEFT, 6, INPUT_LEFT), (BACK, 4, INPUT_DOWN)] {
+                let mut rc = RelativeControls::default();
+                assert_eq!(rc.map(steering, 0, held, false), want);
+                assert!((0..300).all(|_| rc.map(steering, facing, held, false) == want));
+                // Pushed again, it is read from the new view.
+                rc.map(steering, facing, NONE, false);
+                assert_ne!(rc.map(steering, facing, held, false), want);
+            }
         }
-        assert_eq!(rc.map(2, RIGHT, false), INPUT_DOWN);
-        // Turning around happens once, however long it is held.
+    }
+
+    #[test]
+    fn the_camera_waits_while_he_walks_back() {
         let mut rc = RelativeControls::default();
-        assert_eq!(rc.map(0, BACK, false), INPUT_DOWN);
-        assert!((0..200).all(|_| rc.map(4, BACK, false) == INPUT_DOWN));
+        let mut step = |facing, held| (rc.map(Steering::Behind, facing, held, false), rc.view());
+        assert_eq!(step(0, BACK), (INPUT_DOWN, Some(0)));
+        assert_eq!(step(4, BACK), (INPUT_DOWN, Some(0)));
+        // Left is still the camera's left, and it swings once he has turned.
+        assert_eq!(step(4, LEFT), (INPUT_LEFT, Some(0)));
+        assert_eq!(step(6, LEFT), (INPUT_LEFT, None));
+        assert_eq!(step(6, NONE), (0, None));
+        // On, after back, turns him away from the camera again.
+        assert_eq!(step(6, BACK), (INPUT_RIGHT, Some(6)));
+        assert_eq!(step(2, BACK), (INPUT_RIGHT, Some(6)));
+        assert_eq!(step(2, FORWARD), (INPUT_LEFT, Some(6)));
+        assert_eq!(step(6, FORWARD), (INPUT_LEFT, None));
+        // Let go, it swings behind him.
+        step(6, NONE);
+        step(6, BACK);
+        step(2, BACK);
+        assert_eq!(step(2, NONE), (0, None));
+        // From his eyes it always looks where he does.
+        let mut rc = RelativeControls::default();
+        rc.map(Steering::Eyes, 0, BACK, false);
+        assert_eq!(rc.view(), None);
     }
 
     #[test]
     fn a_held_turn_follows_the_game_turning_dig_dug_itself() {
-        let mut rc = RelativeControls::default();
-        assert_eq!(rc.map(6, LEFT, false), INPUT_DOWN);
-        assert_eq!(rc.map(0, LEFT, false), INPUT_LEFT);
+        for steering in BOTH {
+            let mut rc = RelativeControls::default();
+            assert_eq!(rc.map(steering, 6, LEFT, false), INPUT_DOWN);
+            assert_eq!(rc.map(steering, 0, LEFT, false), INPUT_LEFT);
+        }
+    }
+
+    #[test]
+    fn the_fixed_camera_looks_up_the_screen_whichever_way_he_faces() {
+        let mut scene = synthetic_scene();
+        let mut r = ModeRenderer::new(ViewMode::ThirdPerson);
+        for facing in [0, 2, 4, 6] {
+            scene.player.as_mut().unwrap().facing = facing;
+            r.relative_controls = false;
+            r.smooth_pos = None;
+            assert_eq!(r.plan(&scene, None, 1.0, 1.0 / 60.0, false).cam.yaw, 0.0);
+            r.relative_controls = true;
+            r.smooth_pos = None;
+            assert_eq!(r.plan(&scene, None, 1.0, 1.0 / 60.0, false).cam.yaw, yaw_for_facing(facing));
+        }
     }
 
     #[test]

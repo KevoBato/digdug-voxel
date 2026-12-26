@@ -43,10 +43,8 @@ type MenuPainter<'a> = &'a dyn Fn(usize, usize) -> Vec<Overlay>;
 fn window_title(renderer: &ModeRenderer) -> String {
     let extra = match renderer.mode {
         ViewMode::Voxel => format!(" ({:?} camera)", renderer.voxel_camera),
-        m if m.turns_with_player() && renderer.relative_controls => {
-            " (turn controls, [T] to switch)".to_string()
-        }
-        m if m.turns_with_player() => " (screen-direction controls, [T] to switch)".to_string(),
+        ViewMode::ThirdPerson if renderer.relative_controls => " (camera behind, [T] to switch)".to_string(),
+        ViewMode::ThirdPerson => " (fixed camera, [T] to switch)".to_string(),
         _ => String::new(),
     };
     format!(
@@ -996,7 +994,7 @@ fn main() {
 
         // Arcade cabinet inputs (4-way priority on joystick)
         let mut buttons = 0u8;
-        let fp_turns = renderer.mode.turns_with_player() && renderer.relative_controls;
+        let steering = renderer.steering();
         let mut ways = [
             (Key::Up, Key::W, pad::UP),
             (Key::Down, Key::S, pad::DOWN),
@@ -1037,7 +1035,8 @@ fn main() {
             // Read every tick, as each one can turn Dig Dug.
             let fire = buttons & INPUT_FIRE != 0;
             let facing = scene.player.map(|p| p.facing);
-            machine.bus.buttons = buttons | relative.joystick(fp_turns, facing, ways, fire);
+            machine.bus.buttons = buttons | relative.joystick(steering, facing, ways, fire);
+            renderer.keep_view = relative.view();
             if let Some(start) = starter.as_mut() {
                 match start.step(machine.bus.namco_credit, playing(&machine)) {
                     Some(pressing) => machine.bus.buttons = pressing,

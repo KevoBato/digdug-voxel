@@ -57,13 +57,15 @@ All the original keys still work (5 coin, 1 start, arrows/WASD, Space pump, R re
 | Mouse wheel, + / -, Page Up / Page Down | Zoom the follow and third-person cameras; each keeps its own level while the game runs |
 | Q / E | Turn the voxel camera around the field |
 | M | Map of the original screen in the corner (3D modes) |
-| T | First- and third-person controls: turn-style or screen-direction |
+| T | Third-person camera: behind Dig Dug, or fixed |
 | --fullscreen | Borderless fullscreen at the monitor size (from the voxel branch) |
 
-Turn controls (first- and third-person): Up = walk forward, Down = turn around, Left/Right =
-turn, always as seen from the camera. Dig Dug turns only at grid lines, so a tap
-is remembered and he turns at the next one; pumping calls it off. Keep holding
-Left/Right and he goes on turning; Down turns him around once.
+In first and third person, directions are as seen from the camera. A push
+turns Dig Dug once and he walks on while it is held. He turns only at grid
+lines, so a tap is remembered and he turns at the next one; pumping calls it
+off. In third person, Down walks him toward the camera, which swings behind
+him when it is let go. With the fixed camera nothing swings: it always looks
+up the arcade screen, so left is left and rocks fall down the picture.
 
 ## How it works
 
