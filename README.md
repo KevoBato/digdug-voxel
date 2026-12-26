@@ -4,6 +4,8 @@
 
 <p align="center"><em>An unofficial fan project, not affiliated with or endorsed by Bandai Namco.</em></p>
 
+<p align="center"><strong>This project is made with the help of AI.</strong></p>
+
 Play the 1982 arcade classic **Dig Dug** in 3D on Windows, Linux and iPhone. Dig through a voxel world, go down the
 tunnels in first or third person, or play it the original way. Bring your own `digdug.zip`.
 
