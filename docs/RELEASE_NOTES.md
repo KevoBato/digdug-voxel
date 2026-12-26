@@ -4,6 +4,10 @@ An unofficial fan project, not affiliated with or endorsed by Bandai Namco.
 
 **You need your own ROMs.** Nothing here includes them: use your MAME `digdug.zip` (Rev 2).
 
+## New in v0.7.1
+
+- Dig Dug walks smoothly in third person, and in the whole-field view that follows him, instead of shaking
+
 ## New in v0.7.0
 
 - V-curve: the 3D world now bends down into the distance, like a small planet. It starts at 3, the strongest. 7, or "V-curve" in the picture menu, changes it to off, 1 or 2
