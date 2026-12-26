@@ -16,10 +16,11 @@ cargo test --locked --all-targets
 These tests use synthetic data and need no arcade ROMs. Build and play with
 `cargo run --locked --release --bin digdug` after following the README's ROM setup.
 
-With your own supported ROMs, run the gameplay and translation regressions:
+With your own supported ROMs, also compare the game with the version it was
+rewritten from:
 
 ```sh
-cargo test --locked --release --all-targets -- --include-ignored
+cargo test --locked --release --all-targets --features check -- --include-ignored
 ```
 
 ROM-dependent tests are ignored by default. Gameplay scenarios exercise deaths,
@@ -34,7 +35,10 @@ Mention the operating system and supported ROM set used. For a fix, describe the
 behavior changed and how you checked it. Keep a small regression when it protects
 a real bug; documentation and simple reversible edits do not need new tests.
 
-When extracting translated game logic, preserve memory/register effects at its
+The game is in `src/native`. A change there that should not change how it plays must
+still pass `the_same_game`; one that should needs a word on why.
+
+In the older version (`--features check`), preserve memory/register effects at its
 existing boundary. The [player code guide](docs/PLAYER_SYSTEM.md) explains this
 separation. Unknown addresses should remain explicit failures. State clearly
 when a test stages memory instead of reaching a state through normal controls.

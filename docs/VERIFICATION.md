@@ -9,7 +9,7 @@ For an independent whole-machine timing reference, use the
 under the same reset, DIP, initial EAROM and scripted input conditions.
 
 ```sh
-cargo run --locked --release --bin verify_decomp -- --frames 2000 --script tools/mame/inputscript.txt --strict-registers
+cargo run --locked --release --features check --bin verify_decomp -- --frames 2000 --script tools/mame/inputscript.txt --strict-registers
 ```
 
 `--help` lists the options without loading ROMs. Scripts contain a hexadecimal

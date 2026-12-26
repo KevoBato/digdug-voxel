@@ -86,7 +86,7 @@ the documented timing limitations remain; do not treat a generated report alone
 as a passing check. To compare saved captures without MAME or ROM loading:
 
 ```powershell
-cargo run --locked --release --bin timeline -- compare --native PATH\native.timeline --reference PATH\reference.timeline
+cargo run --locked --release --features check --bin timeline -- compare --native PATH\native.timeline --reference PATH\reference.timeline
 ```
 
 The traces contain the complete 8 KB shared-RAM window after every frame, but the

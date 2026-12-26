@@ -3,6 +3,7 @@
 //! ROM art, exactly like `video::render_arcade_frame`, so the original game
 //! logic is untouched.
 
+use crate::native::{Picture, Sprite, World};
 use crate::rom::DigDugRoms;
 use crate::video::{ARCADE_HEIGHT, ARCADE_WIDTH, TILEADDR};
 
@@ -256,31 +257,29 @@ impl Scene {
         self.cells[y * W + x]
     }
 
-    /// Rebuilds the layers from the machine's shared RAM ($8000..$9FFF).
-    pub fn update(&mut self, shared_ram: &[u8; 0x2000], video_latch: u8, roms: &DigDugRoms) {
-        let r = |addr: u16| shared_ram[(addr - 0x8000) as usize];
+    /// Rebuilds the layers from the game as it is now.
+    pub fn update(&mut self, world: &World, roms: &DigDugRoms) {
+        let picture = world.picture();
         self.hd = None;
         self.generation = self.generation.wrapping_add(1);
-        self.extract_tiles(shared_ram, video_latch, roms);
-        self.extract_sprites(shared_ram, roms);
-        self.in_game = (r(0x8400) & 0x40) != 0;
-        let attract = (r(0x8657) & 0x02) != 0;
+        self.extract_tiles(&picture, roms);
+        self.extract_sprites(&picture, roms);
+        self.in_game = world.playing;
         // Low nibble 0/2/4/6 = up/right/down/left; 8 is neutral, which keeps
         // the last real facing so the first-person camera doesn't snap to up.
-        let latch = r(0x85AE) & 0x0F;
-        let facing = if matches!(latch, 0 | 2 | 4 | 6) {
-            latch
+        let way = world.digger.way;
+        let facing = if matches!(way, 0 | 2 | 4 | 6) {
+            way
         } else {
             self.player.map(|p| p.facing).unwrap_or(4)
         };
-        let harpoon = (r(0x8401) & 0x08) != 0 || (r(0x8403) & 0x04) != 0;
-        // Position from the shadow sprite table ($98A2/$98A3), which the
+        let harpoon = world.shooting();
+        // Position from the digger's own sprite, which the
         // renderer turns into a top-left of (x - 16, y + 16). It is read
         // directly because the drawn sprite can lag a frame behind, and X
         // reads 0 between lives, when there is no player to follow.
-        let x = r(0x98A2);
-        let y = r(0x98A3);
-        self.player = if (self.in_game || attract) && x != 0 {
+        let Sprite { x, y, .. } = world.sprites[PLAYER_SPRITE];
+        self.player = if (self.in_game || world.demo) && x != 0 {
             Some(PlayerView {
                 cx: x as f32 - 16.0 + 8.0,
                 cy: y as f32 + 16.0 + 8.0,
@@ -292,11 +291,10 @@ impl Scene {
         };
     }
 
-    fn extract_tiles(&mut self, shared_ram: &[u8; 0x2000], video_latch: u8, roms: &DigDugRoms) {
-        let bg_select = (video_latch & 0x03) as usize;
-        let tx_color_mode = (video_latch & 0x04) != 0;
-        let bg_disable = (video_latch & 0x08) != 0;
-        let bg_color_bank = (video_latch & 0x30) as usize;
+    fn extract_tiles(&mut self, picture: &Picture, roms: &DigDugRoms) {
+        let bg_select = usize::from(picture.backdrop.map);
+        let bg_disable = picture.backdrop.black;
+        let bg_color_bank = 16 * usize::from(picture.backdrop.colours);
         self.bg_enabled = !bg_disable;
 
         for row in 0..36 {
@@ -311,14 +309,10 @@ impl Scene {
                 let bg_colors = &roms.tile_clut_rgb[(bg_color_bank + bg_color_group) & 0x3F];
                 let bg_tile = &roms.bgtiles_decoded[bg_chr];
 
-                let fg_code = shared_ram[vram_addr];
+                let fg_code = picture.tiles[vram_addr];
                 let fg_chr = fg_code as usize;
                 let fg_tile = &roms.chars_decoded[fg_chr & 0x7F];
-                let fg_pal_idx = if tx_color_mode {
-                    fg_chr & 0x0F
-                } else {
-                    ((fg_chr >> 4) & 0x0E) | ((fg_chr >> 3) & 0x02)
-                };
+                let fg_pal_idx = ((fg_chr >> 4) & 0x0E) | ((fg_chr >> 3) & 0x02);
                 let fg_rgb = roms.palette_rgb[fg_pal_idx & 0x1F];
 
                 for py in 0..8 {
@@ -343,24 +337,15 @@ impl Scene {
         }
     }
 
-    fn extract_sprites(&mut self, shared_ram: &[u8; 0x2000], roms: &DigDugRoms) {
+    fn extract_sprites(&mut self, picture: &Picture, roms: &DigDugRoms) {
         self.sprites.clear();
         self.sprite_layer.fill(0);
         self.sprite_owner.fill(255);
-        for idx in 0..64 {
-            let off = idx * 2;
-            let attr_hi = shared_ram[0x1B80 + off + 1];
-            if (attr_hi & 0x02) != 0 {
-                continue;
-            }
-            let raw_code = shared_ram[0x0B80 + off];
-            let color = (shared_ram[0x0B80 + off + 1] & 0x3F) as usize;
-            let mut flags = shared_ram[0x1B80 + off];
-            let base_x = (shared_ram[0x1380 + off] as i32) - 16;
-            let mut base_y = (shared_ram[0x1380 + off + 1] as i32) - 40 + 1;
-            if base_y < 16 {
-                base_y += 256;
-            }
+        for (idx, sprite) in picture.sprites.iter().enumerate() {
+            let raw_code = sprite.code;
+            let color = usize::from(sprite.colour & 0x3F);
+            let mut flags = sprite.flip;
+            let (base_x, base_y) = sprite.place();
             let mut code = raw_code as usize;
             if (raw_code & 0x80) != 0 {
                 flags |= 0x0C;

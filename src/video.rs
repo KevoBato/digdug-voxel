@@ -1,5 +1,6 @@
-use crate::decomp::{MonsterStatus, RockStatus};
-use crate::hardware::DigDugMachine;
+use crate::native::watch::{MonsterStatus, RockStatus};
+use crate::native::{who, Picture};
+use crate::session::Session;
 use crate::rom::DigDugRoms;
 
 pub const ARCADE_WIDTH: usize = 224;
@@ -72,17 +73,15 @@ const BADGE_SLATE_FG: u32 = 0xF4F4F6;
 const BADGE_ROSE_BG: u32 = 0x3F1A24;
 const BADGE_ROSE_FG: u32 = 0xFB7185;
 
-/// Renders the 224x288 upright Dig Dug arcade framebuffer from VRAM + Playfield PROM + 64 Sprites.
+/// Renders the 224x288 upright Dig Dug arcade framebuffer from its tiles, its backdrop and its sprites.
 pub fn render_arcade_frame(
-    shared_ram: &[u8; 0x2000],
-    video_latch: u8,
+    picture: &Picture,
     roms: &DigDugRoms,
     arcade_fb: &mut [u32; ARCADE_WIDTH * ARCADE_HEIGHT],
 ) {
-    let bg_select = (video_latch & 0x03) as usize;
-    let tx_color_mode = (video_latch & 0x04) != 0;
-    let bg_disable = (video_latch & 0x08) != 0;
-    let bg_color_bank = (video_latch & 0x30) as usize;
+    let bg_select = usize::from(picture.backdrop.map);
+    let bg_disable = picture.backdrop.black;
+    let bg_color_bank = 16 * usize::from(picture.backdrop.colours);
 
     // 1. Render 36x28 background dirt tiles + foreground HUD/tunnel 8x8 characters
     for row in 0..36 {
@@ -100,13 +99,9 @@ pub fn render_arcade_frame(
             let bg_tile = &roms.bgtiles_decoded[bg_chr];
 
             // Foreground 1bpp character layer (`$8000..$83FF` + `dd1.9`)
-            let fg_chr = shared_ram[vram_addr] as usize;
+            let fg_chr = usize::from(picture.tiles[vram_addr]);
             let fg_tile = &roms.chars_decoded[fg_chr & 0x7F];
-            let fg_pal_idx = if tx_color_mode {
-                fg_chr & 0x0F
-            } else {
-                ((fg_chr >> 4) & 0x0E) | ((fg_chr >> 3) & 0x02)
-            };
+            let fg_pal_idx = ((fg_chr >> 4) & 0x0E) | ((fg_chr >> 3) & 0x02);
             let fg_rgb = roms.palette_rgb[fg_pal_idx & 0x1F];
 
             let base_y = row * 8;
@@ -128,24 +123,13 @@ pub fn render_arcade_frame(
         }
     }
 
-    // 2. Render 64 hardware sprites ($8B80..$8BFF code/color, $9380..$93FF pos, $9B80..$9BFF flip/size)
+    // 2. Render the 64 sprites
     // Following Galagino/MAME upright transformation:
-    for idx in 0..64 {
-        let off = idx * 2;
-        let attr_hi = shared_ram[0x1B80 + off + 1];
-        if (attr_hi & 0x02) != 0 {
-            continue;
-        }
-
-        let raw_code = shared_ram[0x0B80 + off];
-        let color = (shared_ram[0x0B80 + off + 1] & 0x3F) as usize;
-        let mut flags = shared_ram[0x1B80 + off];
-
-        let base_x = (shared_ram[0x1380 + off] as i32) - 16;
-        let mut base_y = (shared_ram[0x1380 + off + 1] as i32) - 40 + 1;
-        if base_y < 16 {
-            base_y += 256;
-        }
+    for sprite in &picture.sprites {
+        let raw_code = sprite.code;
+        let color = usize::from(sprite.colour & 0x3F);
+        let mut flags = sprite.flip;
+        let (base_x, base_y) = sprite.place();
 
         let mut code = raw_code as usize;
         if (raw_code & 0x80) != 0 {
@@ -252,7 +236,7 @@ fn dir_name(dir: u8) -> &'static str {
 /// Renders either the Clean Arcade Window (`720x912`, `show_telemetry = false`)
 /// or the Expanded Hardware & Game Guide Window (`1480x912`, `show_telemetry = true`).
 pub fn render_workbench_window(
-    machine: &DigDugMachine,
+    session: &Session,
     arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
     window_fb: &mut [u32],
     show_telemetry: bool,
@@ -289,13 +273,16 @@ pub fn render_workbench_window(
         );
         draw_text(window_fb, fb_w, bx + bw + 6, 11, label_txt, TEXT_PRIMARY);
     }
-    let snap = machine.snapshot();
+    let world = &session.world;
+    let now = world.watch();
+    let me = world.sprites[who::DIGGER];
+    let player = &world.players[world.turn];
     draw_badge(
         window_fb,
         fb_w,
         610,
         8,
-        &format!("CRED {:02X}", snap.credits_bcd),
+        &format!("CRED {:02}", session.credits),
         BADGE_EMERALD_BG,
         BADGE_EMERALD_FG,
     );
@@ -353,13 +340,13 @@ pub fn render_workbench_window(
         2,
     );
 
-    let (mode_label, mode_bg, mode_fg) = if snap.in_game {
-        if snap.active_player == 2 {
+    let (mode_label, mode_bg, mode_fg) = if world.playing {
+        if world.turn == 1 {
             ("ACTIVE - PLAYER 2", BADGE_AMBER_BG, BADGE_AMBER_FG)
         } else {
             ("ACTIVE - PLAYER 1", BADGE_EMERALD_BG, BADGE_EMERALD_FG)
         }
-    } else if snap.attract_demo {
+    } else if world.demo {
         ("ATTRACT DEMO", BADGE_AMBER_BG, BADGE_AMBER_FG)
     } else {
         ("TITLE / STANDBY", BADGE_SLATE_BG, BADGE_SLATE_FG)
@@ -367,44 +354,23 @@ pub fn render_workbench_window(
     let mut bx = px + 18;
     bx += draw_badge(window_fb, fb_w, bx, 38, mode_label, mode_bg, mode_fg) + 10;
 
-    let shown_round = if snap.active_player == 2 {
-        snap.p2_round.max(1)
-    } else {
-        snap.p1_round.max(1)
-    };
-    let map_layout = if snap.stage_layout_idx > 0 {
-        snap.stage_layout_idx
-    } else if shown_round <= 15 {
-        shown_round
-    } else {
-        12 + ((shown_round - 16) & 3)
-    };
     bx += draw_badge(
         window_fb,
         fb_w,
         bx,
         38,
-        &format!("ROUND {} (MAP #{}/15)", shown_round, map_layout),
+        &format!("ROUND {} (MAP #{}/15)", now.round, now.layout),
         BADGE_SLATE_BG,
         BADGE_AMBER_FG,
     ) + 10;
-    let (player_lives, player_score_str) = if snap.active_player == 2 {
-        (
-            snap.p2_lives,
-            format!("2UP: {:06}  HI: {:06}", snap.p2_score, snap.high_score),
-        )
-    } else {
-        (
-            snap.p1_lives,
-            format!("1UP: {:06}  HI: {:06}", snap.p1_score, snap.high_score),
-        )
-    };
+    let player_score_str =
+        format!("{}UP: {:06}  HI: {:06}", world.turn + 1, player.score, world.best_score);
     bx += draw_badge(
         window_fb,
         fb_w,
         bx,
         38,
-        &format!("LIVES: {}", player_lives),
+        &format!("LIVES: {}", player.lives),
         BADGE_SLATE_BG,
         TEXT_PRIMARY,
     ) + 10;
@@ -421,20 +387,20 @@ pub fn render_workbench_window(
     draw_hline(window_fb, fb_w, px + 18, 64, pw - 36, CARD_BORDER);
 
     // Player Position, Depth Stratum & Action
-    let (layer_label, layer_pts) = match snap.digdug_stratum {
+    let (layer_label, layer_pts) = match now.depth {
         0 => ("SURFACE", 200),
         1 => ("LAYER 1", 200),
         2 => ("LAYER 2", 300),
         3 => ("LAYER 3", 400),
         _ => ("LAYER 4", 500),
     };
-    let player_action = if snap.harpoon_tethered {
+    let player_action = if world.hose.hooked {
         "PUMPING ENEMY!"
-    } else if snap.harpoon_active {
+    } else if world.shooting() {
         "FIRING HARPOON"
-    } else if snap.digdug_digging {
+    } else if now.digging {
         "DIGGING DIRT"
-    } else if snap.digdug_moving {
+    } else if now.walking {
         "WALKING TUNNEL"
     } else {
         "IDLE / STOPPED"
@@ -446,7 +412,7 @@ pub fn render_workbench_window(
         76,
         &format!(
             "DIG DUG     X={:3} Y={:3}   {} ({} PT POP)   {}",
-            snap.digdug_x, snap.digdug_y, layer_label, layer_pts, player_action
+            me.x, me.y, layer_label, layer_pts, player_action
         ),
         TEXT_PRIMARY,
     );
@@ -460,28 +426,28 @@ pub fn render_workbench_window(
     );
 
     // Monster Speed + Visual Bar
-    let spd_pct = (snap.monster_speed as usize * 100) / 255;
+    let spd_pct = (now.monster_speed as usize * 100) / 255;
     draw_text(
         window_fb,
         fb_w,
         px + 18,
         124,
-        &format!("ENEMY PACE  {:3}/255 ({:2}%)", snap.monster_speed, spd_pct),
+        &format!("ENEMY PACE  {:3}/255 ({:2}%)", now.monster_speed, spd_pct),
         TEXT_PRIMARY,
     );
     let bar_x = px + 236;
     let bar_w = 180;
     draw_rect(window_fb, fb_w, bar_x, 125, bar_w, 11, BADGE_SLATE_BG);
-    let fill_w = (snap.monster_speed as usize * bar_w) / 255;
-    let bar_col = if snap.escape_mode || snap.monster_speed >= 220 {
+    let fill_w = (now.monster_speed as usize * bar_w) / 255;
+    let bar_col = if now.escaping || now.monster_speed >= 220 {
         BADGE_ROSE_FG
-    } else if snap.monster_speed > 165 {
+    } else if now.monster_speed > 165 {
         BADGE_AMBER_FG
     } else {
         BADGE_EMERALD_FG
     };
     draw_rect(window_fb, fb_w, bar_x, 125, fill_w, 11, bar_col);
-    let pace_txt = if snap.escape_mode {
+    let pace_txt = if now.escaping {
         "ESCAPE BOOST! (LAST ENEMY FLEEING)"
     } else {
         "NORMAL ROUND SPEED"
@@ -489,20 +455,20 @@ pub fn render_workbench_window(
     draw_text(window_fb, fb_w, bar_x + bar_w + 14, 124, pace_txt, bar_col);
 
     // Bonus Veggie & Boulders Dropped
-    let veg_status = if snap.veggie_active {
+    let veg_status = if now.veggie_out {
         format!(
             "ACTIVE IN CENTER! ({:.1}s LEFT)",
-            snap.veggie_timer_frames as f32 / 60.0
+            now.veggie_left as f32 / 60.0
         )
-    } else if snap.veggie_collected {
-        format!("COLLECTED! (+{} PTS)", snap.veggie_pts)
+    } else if now.veggie_eaten {
+        format!("COLLECTED! (+{} PTS)", now.veggie_points)
     } else {
         format!(
             "{}/2 ROCKS DROPPED (Drop 2 to spawn)",
-            snap.rocks_dropped.min(2)
+            now.rocks_fallen.min(2)
         )
     };
-    let veg_col = if snap.veggie_active || snap.veggie_collected {
+    let veg_col = if now.veggie_out || now.veggie_eaten {
         BADGE_EMERALD_FG
     } else {
         BADGE_AMBER_FG
@@ -514,7 +480,7 @@ pub fn render_workbench_window(
         154,
         &format!(
             "VEGGIE      {} ({} PTS)  ->  {}",
-            snap.veggie_name, snap.veggie_pts, veg_status
+            now.veggie_name, now.veggie_points, veg_status
         ),
         veg_col,
     );
@@ -527,7 +493,7 @@ pub fn render_workbench_window(
         184,
         &format!(
             "STAGE MAP   Map #{:2} of 15  (Rounds 1-15 unique; Rounds 16+ cycle Maps #12-#15)",
-            map_layout
+            now.layout
         ),
         TEXT_SECONDARY,
     );
@@ -550,20 +516,22 @@ pub fn render_workbench_window(
         fb_w,
         px + 176,
         239,
-        "8 Hardware Slots (#0-#3 Pooka, #4-#7 Fygar)",
+        "8 Slots (#0-#3 Pooka, #4-#7 Fygar)",
         TEXT_SECONDARY,
     );
-    let alive_badge = if snap.escape_mode && snap.active_enemies > 0 {
-        format!("ALIVE: {}/{} (FLEEING!)", snap.active_enemies, snap.spawned_enemies)
+    let alive = now.monsters.iter().filter(|m| m.here()).count();
+    let all = now.monsters.iter().filter(|m| **m != MonsterStatus::Unused).count();
+    let alive_badge = if now.escaping && alive > 0 {
+        format!("ALIVE: {}/{} (FLEEING!)", alive, all)
     } else {
-        format!("ALIVE: {} / {}", snap.active_enemies, snap.spawned_enemies)
+        format!("ALIVE: {} / {}", alive, all)
     };
-    let alive_bg = if snap.escape_mode && snap.active_enemies > 0 {
+    let alive_bg = if now.escaping && alive > 0 {
         BADGE_ROSE_BG
     } else {
         BADGE_EMERALD_BG
     };
-    let alive_fg = if snap.escape_mode && snap.active_enemies > 0 {
+    let alive_fg = if now.escaping && alive > 0 {
         BADGE_ROSE_FG
     } else {
         BADGE_EMERALD_FG
@@ -592,25 +560,17 @@ pub fn render_workbench_window(
 
     for m in 0..8 {
         let my = 300 + m * 34;
-        let is_fygar = (snap.monster_type_mask & (1 << m)) != 0;
+        let monster = &world.monsters[m];
+        let is_fygar = monster.fygar;
         let mtype = if is_fygar { "FYGAR" } else { "POOKA" };
-        let mx_pos = snap.monster_x[m];
-        let my_pos = snap.monster_y[m];
-        let inflate = snap.monster_inflate[m] & 0x07;
-        let def_t = snap.monster_deflate_timer[m];
-        let dir_str = dir_name(snap.monster_dir[m]);
-        let status = snap.monster_status[m];
+        let mx_pos = monster.x;
+        let my_pos = monster.y;
+        let inflate = monster.air;
+        let def_t = monster.air_timer();
+        let dir_str = dir_name(monster.way);
+        let status = now.monsters[m];
 
-        let active = matches!(
-            status,
-            MonsterStatus::Walking
-                | MonsterStatus::Ghosting
-                | MonsterStatus::BreathingFire
-                | MonsterStatus::Escaping
-                | MonsterStatus::Inflating
-                | MonsterStatus::Popping
-                | MonsterStatus::Crushed
-        );
+        let active = status.here();
 
         let (row_col, status_text) = match status {
             MonsterStatus::Walking => (TEXT_PRIMARY, format!("WALKING {}", dir_str)),
@@ -690,18 +650,19 @@ pub fn render_workbench_window(
 
     let mut stage_rocks: Vec<(usize, u8, u8, RockStatus, u8)> = Vec::new();
     for r_idx in 0..8 {
-        let st = snap.rock_status[r_idx];
+        let st = now.rocks[r_idx];
         if st != RockStatus::Unused {
             stage_rocks.push((
                 stage_rocks.len() + 1,
-                snap.rock_x[r_idx],
-                snap.rock_y[r_idx],
+                world.rocks[r_idx].x,
+                world.rocks[r_idx].y,
                 st,
-                snap.rock_wobble_timer[r_idx],
+                world.rocks[r_idx].timer(),
             ));
         }
     }
-    let rock_badge = format!("INTACT: {} / {}", snap.rocks_intact, stage_rocks.len());
+    let intact = now.rocks.iter().filter(|r| matches!(r, RockStatus::Resting | RockStatus::Wobbling | RockStatus::Falling)).count();
+    let rock_badge = format!("INTACT: {} / {}", intact, stage_rocks.len());
     let rock_badge_w = rock_badge.len() * 8 + 14;
     draw_badge(
         window_fb,

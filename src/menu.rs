@@ -204,8 +204,8 @@ impl Item {
             Self::FrameRate if s.fps == 0 => "NONE".into(),
             Self::FrameRate => s.fps.to_string(),
             Self::ShowFps => on(s.show_fps),
-            Self::Lives => LIVES[s.lives].0.to_string(),
-            Self::Difficulty => DIFFICULTIES[s.difficulty].0.into(),
+            Self::Lives => LIVES[s.lives].to_string(),
+            Self::Difficulty => DIFFICULTIES[s.difficulty].into(),
             Self::TurnControls => if s.turn_controls { "BEHIND HIM" } else { "FIXED" }.into(),
             Self::DeadZone => format!("{}%", s.dead_zone),
             _ => return None,
@@ -490,7 +490,7 @@ impl Starter {
     /// The cabinet buttons for this tick, or None when done (or, after ten
     /// seconds, given up).
     pub fn step(&mut self, credits: u8, in_game: bool) -> Option<u8> {
-        use crate::hardware::{INPUT_COIN, INPUT_START1, INPUT_START2};
+        use crate::session::{INPUT_COIN, INPUT_START1, INPUT_START2};
         if in_game || self.ticks > 600 {
             return None;
         }

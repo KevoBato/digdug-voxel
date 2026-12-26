@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use digdug_re::gpu::Gpu;
-use digdug_re::hardware::DigDugMachine;
+use digdug_re::session::Session;
 use digdug_re::modes::{counter_overlays, ModeRenderer, Overlay, ViewMode, VoxelCamera};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::{synthetic_scene, PlayerView, Scene, SpriteImage};
@@ -13,7 +13,7 @@ use minifb::{Window, WindowOptions};
 #[ignore = "needs local ROMs, a desktop and a graphics card"]
 fn graphics_card_pictures_match_the_processor() {
     let roms = DigDugRoms::load_from_extracted_dir(Path::new("roms/extracted")).unwrap();
-    let mut machine = DigDugMachine::new_unbooted(roms);
+    let mut session = Session::new(roms);
     let mut scene = Scene::new();
     let mut arcade = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let (w, h) = (640, 360);
@@ -29,17 +29,17 @@ fn graphics_card_pictures_match_the_processor() {
     };
     let mut expected = vec![0u32; w * h];
     for f in 0..=1500usize {
-        machine.bus.buttons = match f {
+        session.buttons = match f {
             205..=210 => 0x40,
             225..=230 => 0x20,
             _ => 0,
         };
-        machine.run_frame();
+        session.tick();
         if ![100, 700, 1500].contains(&f) {
             continue;
         }
-        scene.update(&machine.bus.shared_ram, machine.bus.video_latch, &machine.bus.roms);
-        render_arcade_frame(&machine.bus.shared_ram, machine.bus.video_latch, &machine.bus.roms, &mut arcade);
+        scene.update(&session.world, &session.roms);
+        render_arcade_frame(&session.world.picture(), &session.roms, &mut arcade);
         for (mode, camera) in [
             (ViewMode::Voxel, VoxelCamera::Overview),
             (ViewMode::Voxel, VoxelCamera::Follow),

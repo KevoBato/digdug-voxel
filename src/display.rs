@@ -5,7 +5,7 @@
 //! This is scenery only: the playable field is unchanged.
 use std::path::PathBuf;
 
-use crate::hardware::DigDugMachine;
+use crate::session::Session;
 use crate::hd::HdRenderer;
 use crate::texture_pack::TexturePack;
 use crate::video::{ARCADE_HEIGHT, ARCADE_WIDTH, TILEADDR};
@@ -148,17 +148,17 @@ impl WidePresenter {
     /// Returns a `width * height` picture ready to show without further scaling.
     pub fn present(
         &mut self,
-        machine: &DigDugMachine,
+        session: &Session,
         arcade: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
         width: usize,
         height: usize,
     ) -> &[u32] {
         if self.hd.is_some() {
             let hd = self.hd.as_mut().unwrap();
-            return hd.present(machine, self.integer_scale, width, height);
+            return hd.present(session, self.integer_scale, width, height);
         }
         self.resize(width, height);
-        self.compose(machine, arcade);
+        self.compose(session, arcade);
         for (source, line) in self.wide.chunks_exact(self.source_width).zip(self.stretched.chunks_exact_mut(width)) {
             for (pixel, sample) in line.iter_mut().zip(&self.columns) {
                 *pixel = sample.map_or(0, |(a, b, weight)| blend(source[a], source[b], weight));
@@ -179,12 +179,12 @@ impl WidePresenter {
         &self.output
     }
 
-    fn compose(&mut self, machine: &DigDugMachine, arcade: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT]) {
+    fn compose(&mut self, session: &Session, arcade: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT]) {
         let margin = (self.source_width - ARCADE_WIDTH) / 2;
-        let latch = machine.bus.video_latch;
-        // Background 0 is the dirt field; the others are title and test pictures.
-        let scenery = machine.bus.game_started && latch & 0x0B == 0;
-        let roms = &machine.bus.roms;
+        let backdrop = session.world.backdrop;
+        // Backdrop 0 is the dirt field; the others are for the title.
+        let scenery = backdrop.map == 0 && !backdrop.black;
+        let roms = &session.roms;
         for (y, line) in self.wide.chunks_exact_mut(self.source_width).enumerate() {
             line.fill(0);
             let (row, py) = (y / 8, y % 8);
@@ -197,7 +197,7 @@ impl WidePresenter {
                     let field_x = (x as isize - margin as isize).rem_euclid(ARCADE_WIDTH as isize) as usize;
                     let tile = usize::from(roms.gfx4_playfield[usize::from(TILEADDR[row][field_x / 8])]);
                     let pen = usize::from(roms.bgtiles_decoded[tile][py][field_x % 8] & 3);
-                    let color = roms.tile_clut_rgb[(usize::from(latch & 0x30) + (tile >> 4)) & 0x3F][pen];
+                    let color = roms.tile_clut_rgb[(16 * usize::from(backdrop.colours) + (tile >> 4)) & 0x3F][pen];
                     *pixel = blend(0, color, 128);
                 }
             }

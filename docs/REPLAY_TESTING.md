@@ -48,7 +48,7 @@ This validates input extraction; it does not compare gameplay.
 With your own ROMs installed in `roms/extracted`, run the full converted script:
 
 ```sh
-cargo run --locked --release --bin replay -- --script tools/mame/out/rg1-inputs.txt --dip-a A1 --dip-b 24 --output tools/mame/out/rg1-native.csv
+cargo run --locked --release --features check --bin replay -- --script tools/mame/out/rg1-inputs.txt --dip-a A1 --dip-b 24 --output tools/mame/out/rg1-native.csv
 ```
 
 The runner starts from power-on with zero EAROM, applies the first input before
@@ -121,7 +121,7 @@ compared, zero mismatches, timeouts, early reference halts or unsupported
 instructions**. Reproduce that diagnostic with:
 
 ```sh
-cargo run --locked --release --bin verify_decomp -- --frames 5400 --script tools/mame/out/rg1-inputs.txt --script-start 1 --dip-a A1 --dip-b 24 --strict-registers
+cargo run --locked --release --features check --bin verify_decomp -- --frames 5400 --script tools/mame/out/rg1-inputs.txt --script-start 1 --dip-a A1 --dip-b 24 --strict-registers
 ```
 
 This checks observed translated routine endpoints against original instructions

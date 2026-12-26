@@ -6,30 +6,22 @@
 //! pictures, then cut to the same box as the scene's original sprite image.
 use std::sync::Arc;
 
-use crate::hardware::DigDugMachine;
+use crate::native::{Backdrop, Picture};
 use crate::png::Image;
 use crate::rom::DigDugRoms;
 use crate::scene::{HdArt, Scene, H, W};
+use crate::session::Session;
 use crate::texture_pack::{big_code, Art, TexturePack, BIG_LAYOUT};
 use crate::video::TILEADDR;
 
 /// Most enlargement used in 3D; more would only cost memory and time.
 pub const MAX_K: usize = 4;
 
-/// Updates the 3D scene from the machine after a game tick.
-pub fn refresh_scene(scene: &mut Scene, machine: &DigDugMachine, hd3d: Option<&mut Hd3d>) {
-    scene.update(
-        &machine.bus.shared_ram,
-        machine.bus.video_latch,
-        &machine.bus.roms,
-    );
+/// Updates the 3D scene after a game tick.
+pub fn refresh_scene(scene: &mut Scene, session: &Session, hd3d: Option<&mut Hd3d>) {
+    scene.update(&session.world, &session.roms);
     if let Some(hd) = hd3d {
-        hd.apply(
-            scene,
-            &machine.bus.shared_ram,
-            machine.bus.video_latch,
-            &machine.bus.roms,
-        );
+        hd.apply(scene, &session.world.picture(), &session.roms);
     }
 }
 
@@ -37,7 +29,7 @@ pub struct Hd3d {
     pack: TexturePack,
     k: usize,
     bg: Arc<Vec<u32>>,
-    bg_key: Option<u8>,
+    bg_key: Option<Backdrop>,
 }
 
 /// Alpha of 128 or more counts as drawn; cut-outs have hard edges.
@@ -61,19 +53,18 @@ impl Hd3d {
         self.k
     }
 
-    /// Adds high-resolution art to a scene that was just updated from RAM.
+    /// Adds high-resolution art to a scene that was just updated.
     pub fn apply(
         &mut self,
         scene: &mut Scene,
-        ram: &[u8; 0x2000],
-        video_latch: u8,
+        picture: &Picture,
         roms: &DigDugRoms,
     ) {
-        self.update_background(video_latch, roms);
+        self.update_background(picture.backdrop, roms);
         let sprites = scene
             .sprites
             .iter()
-            .map(|s| self.sprite(ram, roms, s.slot, s.x, s.y, s.w, s.h))
+            .map(|s| self.sprite(picture, roms, s.slot, s.x, s.y, s.w, s.h))
             .collect();
         scene.hd = Some(HdArt {
             k: self.k,
@@ -82,17 +73,16 @@ impl Hd3d {
         });
     }
 
-    fn update_background(&mut self, latch: u8, roms: &DigDugRoms) {
-        let key = latch & 0x3B;
-        if self.bg_key == Some(key) {
+    fn update_background(&mut self, backdrop: Backdrop, roms: &DigDugRoms) {
+        if self.bg_key == Some(backdrop) {
             return;
         }
-        self.bg_key = Some(key);
+        self.bg_key = Some(backdrop);
         let k = self.k;
         let (bw, bh) = (W * k, H * k);
         let mut bg = vec![0u32; bw * bh];
-        if latch & 0x08 == 0 {
-            let (map, bank) = (latch & 3, (latch >> 4) & 3);
+        if !backdrop.black {
+            let (map, bank) = (backdrop.map, backdrop.colours);
             let mut place = |image: &Image, x: usize, y: usize| {
                 for (i, line) in image.px.chunks_exact(image.w).enumerate() {
                     if y + i >= bh {
@@ -132,7 +122,7 @@ impl Hd3d {
     #[allow(clippy::too_many_arguments)]
     fn sprite(
         &mut self,
-        ram: &[u8; 0x2000],
+        picture: &Picture,
         roms: &DigDugRoms,
         slot: usize,
         bx: i32,
@@ -140,19 +130,15 @@ impl Hd3d {
         w: usize,
         h: usize,
     ) -> Option<Vec<u32>> {
-        let at = slot * 2;
-        let raw = ram[0x0B80 + at];
-        let color = ram[0x0B81 + at] & 0x3F;
-        let flags = ram[0x1B80 + at];
+        let sprite = &picture.sprites[slot];
+        let raw = sprite.code;
+        let color = sprite.colour & 0x3F;
+        let flags = sprite.flip;
         let big = raw & 0x80 != 0;
         let code = if big { big_code(raw) } else { raw };
         let (double_x, double_y) = (big || flags & 8 != 0, big || flags & 4 != 0);
         let (flip_x, flip_y) = (flags & 2 != 0, flags & 1 != 0);
-        let x = i32::from(ram[0x1380 + at]) - 16;
-        let mut y = i32::from(ram[0x1381 + at]) - 39;
-        if y < 16 {
-            y += 256;
-        }
+        let (x, y) = sprite.place();
         let k = self.k as i32;
         let (cw, ch) = (w * self.k, h * self.k);
         let mut out = vec![0u32; cw * ch];
@@ -277,12 +263,9 @@ mod tests {
         let mut hd = Hd3d::new(TexturePack::open(&folder).unwrap());
         assert_eq!(hd.scale(), 4);
         let roms = blank_roms();
-        let mut ram = [0u8; 0x2000];
-        let at = 17 * 2;
-        ram[0x0B80 + at] = 0x05;
-        ram[0x0B81 + at] = 0x03;
-        ram[0x1380 + at] = 100; // screen x = 84
-        ram[0x1381 + at] = 160; // screen y = 121
+        let mut picture = Picture::default();
+        // At 84, 121 on the screen.
+        picture.sprites[17] = crate::native::Sprite { code: 5, colour: 3, x: 100, y: 105, flip: 0 };
         let mut scene = Scene::new();
         scene.sprites.push(crate::scene::SpriteImage {
             code: 0,
@@ -294,7 +277,7 @@ mod tests {
             flip_x: false,
             pixels: vec![1; 256],
         });
-        hd.apply(&mut scene, &ram, 0, &roms);
+        hd.apply(&mut scene, &picture, &roms);
         let art = scene.hd.as_ref().unwrap();
         assert_eq!(art.k, 4);
         assert_eq!(art.bg[0], 0x11_2233);
@@ -304,8 +287,8 @@ mod tests {
         assert_eq!(sprite[63] & 0xFF_FFFF, 0x00_00FF);
 
         // Horizontally flipped, the halves swap.
-        ram[0x1B80 + at] = 0x02;
-        hd.apply(&mut scene, &ram, 0, &roms);
+        picture.sprites[17].flip = 2;
+        hd.apply(&mut scene, &picture, &roms);
         let sprite = scene.hd.as_ref().unwrap().sprites[0].clone().unwrap();
         assert_eq!(sprite[0] & 0xFF_FFFF, 0x00_00FF);
         let _ = std::fs::remove_dir_all(&folder);

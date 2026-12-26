@@ -46,7 +46,7 @@ try {
 
     Push-Location -LiteralPath $root
     try {
-        & cargo build --locked --release --bin timeline
+        & cargo build --locked --release --features check --bin timeline
         if ($LASTEXITCODE -ne 0) { throw "Native build failed ($LASTEXITCODE)" }
         $timelineExe = Join-Path $root 'target\release\timeline.exe'
         & $timelineExe capture --script (Join-Path $runDir 'inputscript.txt') --script-start $ScriptStart `

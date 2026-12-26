@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use crate::display::{axis, blend, scale_for, Sample};
-use crate::hardware::DigDugMachine;
+use crate::native::Backdrop;
+use crate::session::Session;
 use crate::png::Image;
 use crate::texture_pack::{big_code, char_color, Art, TexturePack, BIG_LAYOUT};
 use crate::video::{ARCADE_HEIGHT, ARCADE_WIDTH, TILEADDR};
@@ -33,7 +34,7 @@ pub struct HdRenderer {
     rows: Vec<Sample>,
     /// Background and side scenery, rebuilt only when the game changes it.
     base: Vec<u32>,
-    base_state: Option<(u8, bool)>,
+    base_state: Option<Backdrop>,
     layer: Vec<u32>,
     stretched: Vec<u32>,
     output: Vec<u32>,
@@ -68,10 +69,10 @@ impl HdRenderer {
         }
     }
 
-    pub fn present(&mut self, machine: &DigDugMachine, integer_scale: bool, w: usize, h: usize) -> &[u32] {
-        self.resize(machine, integer_scale, w, h);
-        self.draw_base(machine);
-        let draws = self.collect(machine);
+    pub fn present(&mut self, session: &Session, integer_scale: bool, w: usize, h: usize) -> &[u32] {
+        self.resize(session, integer_scale, w, h);
+        self.draw_base(session);
+        let draws = self.collect(session);
         let (width, k) = (self.width, self.k);
         let margin = (width - ARCADE_WIDTH * k) / 2;
         let base = &self.base;
@@ -109,7 +110,7 @@ impl HdRenderer {
         &self.output
     }
 
-    fn resize(&mut self, machine: &DigDugMachine, integer_scale: bool, w: usize, h: usize) {
+    fn resize(&mut self, session: &Session, integer_scale: bool, w: usize, h: usize) {
         if self.size == (w, h) {
             return;
         }
@@ -118,7 +119,7 @@ impl HdRenderer {
         // More detail than the window can show would only cost time.
         self.k = self.pack.scale.min(scale.ceil() as usize).max(1);
         self.pack.set_working_scale(self.k);
-        self.pack.preload(&machine.bus.roms);
+        self.pack.preload(&session.roms);
         let needed = (w as f64 / scale - 1e-6).ceil() as usize;
         self.width = needed.max(ARCADE_WIDTH).next_multiple_of(2) * self.k;
         let height = ARCADE_HEIGHT * self.k;
@@ -131,20 +132,20 @@ impl HdRenderer {
         self.output = vec![0; w * h];
     }
 
-    fn draw_base(&mut self, machine: &DigDugMachine) {
-        let latch = machine.bus.video_latch;
+    fn draw_base(&mut self, session: &Session) {
+        let backdrop = session.world.backdrop;
         // As in `WidePresenter`: only the dirt field continues to the sides.
-        let scenery = machine.bus.game_started && latch & 0x0B == 0;
-        if self.base_state == Some((latch & 0x3B, scenery)) {
+        let Backdrop { map, colours: bank, black } = backdrop;
+        let scenery = map == 0 && !black;
+        if self.base_state == Some(backdrop) {
             return;
         }
-        self.base_state = Some((latch & 0x3B, scenery));
+        self.base_state = Some(backdrop);
         self.base.fill(0);
-        if latch & 0x08 != 0 {
+        if black {
             return;
         }
-        let roms = &machine.bus.roms;
-        let (map, bank) = (latch & 3, (latch >> 4) & 3);
+        let roms = &session.roms;
         let (k, width) = (self.k, self.width);
         let field = ARCADE_WIDTH * k;
         let margin = (width - field) / 2;
@@ -182,42 +183,35 @@ impl HdRenderer {
     }
 
     /// Lists characters and sprites in the order the hardware draws them.
-    fn collect(&mut self, machine: &DigDugMachine) -> Vec<Draw> {
-        let (ram, roms) = (&machine.bus.shared_ram, &machine.bus.roms);
+    fn collect(&mut self, session: &Session) -> Vec<Draw> {
+        let (picture, roms) = (session.world.picture(), &session.roms);
         let k = self.k as i32;
         let full = (0, ARCADE_HEIGHT as i32 * k);
         let field = (HUD_ROWS as i32 * k, (ARCADE_HEIGHT - HUD_ROWS) as i32 * k);
         let mut draws = Vec::with_capacity(1100);
         for (row, cells) in TILEADDR.iter().enumerate() {
             for (col, &cell) in cells.iter().enumerate() {
-                let byte = ram[usize::from(cell)];
-                let color = char_color(byte, machine.bus.video_latch & 0x04 != 0);
+                let byte = picture.tiles[usize::from(cell)];
+                let color = char_color(byte, false);
                 if let Some((image, _)) = self.pack.get(Art::Char { code: byte & 0x7F, color }, roms) {
                     let (x, y) = (col as i32 * 8 * k, row as i32 * 8 * k);
                     draws.push(Draw { image, x, y, flip_x: false, flip_y: false, rows: full });
                 }
             }
         }
-        for at in (0..128).step_by(2) {
-            if ram[0x1B81 + at] & 2 != 0 {
-                continue;
-            }
-            let raw = ram[0x0B80 + at];
-            let color = ram[0x0B81 + at] & 0x3F;
+        for sprite in &picture.sprites {
+            let raw = sprite.code;
+            let color = sprite.colour & 0x3F;
             let set = usize::from(color);
             if roms.sprite_clut_rgb[set][0] != 0 && roms.sprite_clut_pen[set][0] != 0x0F {
                 continue;
             }
-            let flags = ram[0x1B80 + at];
+            let flags = sprite.flip;
             let big = raw & 0x80 != 0;
             let code = if big { big_code(raw) } else { raw };
             let (double_x, double_y) = (big || flags & 8 != 0, big || flags & 4 != 0);
             let (flip_x, flip_y) = (flags & 2 != 0, flags & 1 != 0);
-            let x = i32::from(ram[0x1380 + at]) - 16;
-            let mut y = i32::from(ram[0x1381 + at]) - 39;
-            if y < 16 {
-                y += 256;
-            }
+            let (x, y) = sprite.place();
             let mut push = |image, x: i32, y: i32| {
                 draws.push(Draw { image, x: x * k, y: y * k, flip_x, flip_y, rows: field });
             };

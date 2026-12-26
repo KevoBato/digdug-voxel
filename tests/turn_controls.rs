@@ -1,6 +1,6 @@
 //! First- and third-person steering against the real game, which turns Dig
 //! Dug only at grid lines.
-use digdug_re::hardware::*;
+use digdug_re::session::*;
 use digdug_re::modes::{RelativeControls, Steering};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
@@ -13,7 +13,7 @@ const LEFT: [bool; 4] = [false, false, true, false];
 const RIGHT: [bool; 4] = [false, false, false, true];
 
 struct Game {
-    machine: DigDugMachine,
+    session: Session,
     scene: Scene,
     steering: RelativeControls,
 }
@@ -22,7 +22,7 @@ impl Game {
     fn start() -> Self {
         let roms = DigDugRoms::load_from_extracted_dir(Path::new("roms/extracted"))
             .expect("install your own Dig Dug Rev 2 ROMs in roms/extracted");
-        let mut game = Self { machine: DigDugMachine::new(roms), scene: Scene::new(), steering: Default::default() };
+        let mut game = Self { session: Session::new(roms), scene: Scene::new(), steering: Default::default() };
         for frame in 0..700 {
             let buttons = match frame {
                 5..=10 => INPUT_COIN,
@@ -36,10 +36,9 @@ impl Game {
     }
 
     fn tick(&mut self, buttons: u8) {
-        self.machine.bus.buttons = buttons;
-        self.machine.run_frame();
-        let bus = &self.machine.bus;
-        self.scene.update(&bus.shared_ram, bus.video_latch, &bus.roms);
+        self.session.buttons = buttons;
+        self.session.tick();
+        self.scene.update(&self.session.world, &self.session.roms);
     }
 
     fn facing(&self) -> u8 {

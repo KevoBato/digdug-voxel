@@ -56,7 +56,7 @@ for you.
 | **`5`** or **`C`** | Insert a coin |
 | **`1`** or **`Enter`** | Start a 1-player game (needs 1 credit) |
 | **`2`** | Start a 2-player game, taking turns (needs 2 credits) |
-| **`R`** | Restart the arcade machine, keeping high scores |
+| **`R`** | Back to the title, keeping high scores |
 
 ### Views
 
@@ -75,7 +75,7 @@ for you.
 | **`N`** | Detailed or plain dirt and rocks in the 3D views, with soft shadows and glow |
 | **`7`** | V-curve: bends the 3D world down into the distance (off, 1, 2 or 3; starts at 3) |
 | **`T`** | Third-person camera: behind Dig Dug, or fixed so rocks fall down the screen |
-| **`Tab`** | Show or hide the hardware and memory inspector (classic view, in a window) |
+| **`Tab`** | Show or hide the inspector (classic view, in a window) |
 | **`F10`** | Show or hide the frame rate |
 | **`F11`** | Full screen |
 
@@ -161,21 +161,24 @@ roms/extracted/
 └── 136007.113   (  32 bytes) - Master 32-Entry RGB Resistor-Network Palette PROM
 ```
 
-Normal gameplay executes Rust functions. These files remain necessary for sprite/tile bitmaps, color PROM lookup tables, WSG audio waveforms, stage/music data tables, and startup checks. The differential verifier also reads program ROM bytes as its reference input.
+The game reads its pictures, colours, sounds, tunes and level tables from these files. It never runs the arcade
+program in them.
 
 ---
 
 ## How it works
 
-A native Rust translation of Namco's **Dig Dug** (1982, Rev 2), paired with an implementation of its triple-Z80 arcade hardware interfaces.
+The game is written in plain Rust, in [`src/native`](src/native): the digger, monsters, rocks, hose, scores, tunes
+and title each have a file of their own. There is no emulator in it, and no pretend arcade machine.
 
-The gameplay path executes translated Rust routines in [`src/decomp.rs`](src/decomp.rs), using the original register and memory layouts. Hardware support includes Namco `06XX`/`51XX`/`53XX` I/O, ER2055 high-score EAROM state, video, and Namco WSG audio. The project targets a native port; rebuilding the original ROM binary is outside its scope. Translation completeness and full hardware equivalence have not been established.
+It was rewritten from a line-by-line translation of the arcade game. That older version is still here, but is only
+built with `--features check`, to play both side by side and compare them on every tick.
 
 ---
 
 ## Building & Running
 
-### Run the Arcade Cabinet Window
+### Run the game
 
 ```powershell
 cargo run --locked --release --bin digdug
@@ -184,17 +187,19 @@ cargo run --locked --release --bin digdug
 
 ### Check a change
 
-The normal tests use synthetic data and need no arcade ROMs:
+The normal tests need no arcade ROMs:
 
 ```sh
 cargo test --locked --all-targets
 ```
 
-With your own ROMs installed, run the gameplay and translation regressions:
+With your own ROMs in `roms/extracted`, this also compares the game with the version it was rewritten from:
 
 ```sh
-cargo test --locked --release --all-targets -- --include-ignored
+cargo test --locked --release --all-targets --features check -- --include-ignored
 ```
+
+`SEED`, `COUNT` and `TICKS` choose how many made-up games `the_same_game` plays, and for how long.
 
 A quick game smoke check is also available:
 
@@ -202,17 +207,10 @@ A quick game smoke check is also available:
 cargo run --locked --release --bin digdug -- --headless-test
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development, the
-[player code guide](docs/PLAYER_SYSTEM.md) for the extracted rules, and the
-[optional routine verifier](docs/VERIFICATION.md) for investigating translation
-errors. Passing these checks does not establish complete arcade accuracy.
-See the [known limitations](docs/KNOWN_ISSUES.md) for unresolved timing and coverage.
-The [MAME frame timeline](docs/MAME_TIMELINE.md) measures boot and gameplay timing
-against an independently running reference machine.
-The [pump behavior guide](docs/PUMP_SYSTEM.md) explains hooking, inflating,
-releasing and scoring, with repeatable gameplay checks.
-The [recorded-game test](docs/REPLAY_TESTING.md) imports a public 47-minute input
-recording, reports actual gameplay coverage, and explains the measured route drift.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development. These describe the older version and its tools, all of which
+need `--features check`: the [player code](docs/PLAYER_SYSTEM.md), [pump](docs/PUMP_SYSTEM.md),
+[routine verifier](docs/VERIFICATION.md), [MAME timeline](docs/MAME_TIMELINE.md),
+[recorded games](docs/REPLAY_TESTING.md) and [known limitations](docs/KNOWN_ISSUES.md).
 
 ---
 
@@ -277,15 +275,10 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | File | Description |
 | :--- | :--- |
 | [`src/main.rs`](src/main.rs) | Window creation, keyboard and controller input, 60 Hz game ticks, and `--headless-test` runner |
-| [`src/hardware.rs`](src/hardware.rs) | Triple-CPU scheduler (`CPU 0`, `CPU 1`, `CPU 2`), shared 8 KB RAM (`$8000-$9FFF`), and Namco `06XX`/`51XX`/`53XX` custom I/O chips |
-| [`src/decomp.rs`](src/decomp.rs) | Translated CPU 0, CPU 1, and CPU 2 routines (`step_human_cpu0`, `step_human_cpu1`, `step_human_cpu2`) and `GameStateSnapshot` |
-| [`src/player.rs`](src/player.rs) | Directions, positions, turns, two-pixel movement, bounds and rock probes; [`src/player/tunnels.rs`](src/player/tunnels.rs) handles tile sampling/contact and [`src/player/legacy.rs`](src/player/legacy.rs) preserves the processor boundary |
-| [`src/verify.rs`](src/verify.rs) | Differential verification comparator, dead-stack filter, and onward liveness analyzer |
-| [`src/z80_ref.rs`](src/z80_ref.rs) | Separate Z80 interpreter used for bounded differential checks |
-| [`src/bin/verify_decomp.rs`](src/bin/verify_decomp.rs) | Differential verification CLI driver with scripted input playback |
-| [`src/bin/replay.rs`](src/bin/replay.rs) | Long input replay runner with explicit cabinet switches, compact CSV output and actual gameplay coverage totals |
-| [`src/video.rs`](src/video.rs) | Upright `224x288` CRT scanline renderer (36x28 tilemap + 64 hardware sprites in `16x16`/`32x32` flip modes), top control bar, and `[Tab]` hardware/memory inspector |
-| [`src/audio.rs`](src/audio.rs) | Real-time 44.1 kHz 3-channel Namco WSG wavetable synthesizer driven by dual 120 Hz sub-frame register snapshots |
+| [`src/native/`](src/native) | The game itself, and `compare.rs`, which lays it out as the older version did |
+| [`src/session.rs`](src/session.rs) | Buttons, credits, sound and restarts around the game |
+| [`src/video.rs`](src/video.rs) | The upright `224x288` picture and the `[Tab]` inspector |
+| [`src/audio.rs`](src/audio.rs) | Plays the three voices |
 | [`src/rom.rs`](src/rom.rs) | Runtime loader, `digdug.zip` auto-extractor, and ROT90 tile/sprite/PROM decoder |
 | [`src/menu.rs`](src/menu.rs) | In-game menu for keyboard, controller and touch |
 | [`src/pad.rs`](src/pad.rs) | Controller input |
@@ -298,8 +291,7 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | [`src/gpu.rs`](src/gpu.rs) | Drawing the 3D views on the graphics card |
 | [`src/setup_screen.rs`](src/setup_screen.rs) | The Windows and Linux screen that asks for `digdug.zip` |
 | [`src/mobile.rs`](src/mobile.rs), [`src/ios.rs`](src/ios.rs), [`ios/`](ios) | iPhone app |
-| [`src/z80.rs`](src/z80.rs) | Z80 register file, ALU flag helpers, and `Z80Bus` trait |
-| [`src/bin/analyze.rs`](src/bin/analyze.rs) | Control-flow analyzer that generates annotated Z80 listings and the reverse-engineering report |
+| [`src/decomp.rs`](src/decomp.rs), [`src/hardware.rs`](src/hardware.rs), [`src/z80.rs`](src/z80.rs) and more | The older version, only with `--features check` |
 | [`disasm/REVERSE_ENGINEERING_REPORT.md`](disasm/REVERSE_ENGINEERING_REPORT.md) | Reverse-engineered memory map (`$6800-$B840`), hardware register reference, and Round 256 kill-screen analysis |
 
 ---

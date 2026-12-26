@@ -4,18 +4,18 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::audio::{NamcoWsgAudio, Synth};
+use crate::audio::{Audio, Synth};
 use crate::display::{DisplayOptions, WidePresenter};
 use crate::frame_clock::{FpsMeter, MAX_CATCH_UP, TICK_HZ};
 use crate::gpu::Gpu;
-use crate::hardware::{DigDugMachine, INPUT_FIRE};
+use crate::session::{Session, INPUT_FIRE};
 use crate::hd3d::{refresh_scene, Hd3d};
 use crate::menu::{self, Action, Menu, Presses, Starter};
 use crate::modes::{counter_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode, VoxelCamera};
 use crate::pad::{self, PadState};
 use crate::rom::DigDugRoms;
 use crate::scene::Scene;
-use crate::settings::{self, playing, set_switches, Settings};
+use crate::settings::{self, playing, set_rules, Settings};
 use crate::texture_pack::TexturePack;
 use crate::video::{render_arcade_frame, ARCADE_HEIGHT, ARCADE_WIDTH};
 
@@ -55,7 +55,7 @@ impl Pace {
 }
 
 pub struct Game {
-    machine: DigDugMachine,
+    session: Session,
     arcade: Box<[u32; ARCADE_WIDTH * ARCADE_HEIGHT]>,
     cabinet: WidePresenter,
     wide: WidePresenter,
@@ -69,7 +69,7 @@ pub struct Game {
     menu: Menu,
     presses: Presses,
     starter: Option<Starter>,
-    audio: NamcoWsgAudio,
+    audio: Audio,
     pace: Pace,
     meter: FpsMeter,
     counter: String,
@@ -88,10 +88,10 @@ impl Game {
     /// Settings are kept in `folder`, where a `texture_pack` folder is also
     /// used if there is one.
     pub fn new(roms: DigDugRoms, folder: &Path) -> Self {
-        let mut machine = DigDugMachine::new(roms);
+        let mut session = Session::new(roms);
         let settings_file = folder.join(settings::FILE);
         let settings = Settings::load(&settings_file);
-        set_switches(&mut machine, &settings, false);
+        set_rules(&mut session, &settings, false);
         let pack = Some(folder.join("texture_pack")).filter(|p| p.is_dir());
         let options = DisplayOptions { texture_pack: pack.clone(), ..DisplayOptions::default() };
         let wide = WidePresenter::from_options(&options).unwrap_or_else(|e| {
@@ -106,7 +106,7 @@ impl Game {
             std::thread::spawn(crate::detail::prepare);
         }
         let mut game = Self {
-            machine,
+            session,
             arcade: Box::new([0; ARCADE_WIDTH * ARCADE_HEIGHT]),
             cabinet: WidePresenter::new(false),
             wide,
@@ -120,7 +120,7 @@ impl Game {
             menu: Menu::for_touch(),
             presses: Presses::default(),
             starter: None,
-            audio: NamcoWsgAudio::new(),
+            audio: Audio::new(),
             pace: Pace::default(),
             meter: FpsMeter::new(Instant::now()),
             counter: String::new(),
@@ -133,7 +133,7 @@ impl Game {
             frame_dt: 0.0,
         };
         game.render_arcade();
-        refresh_scene(&mut game.scene, &game.machine, game.hd3d.as_mut());
+        refresh_scene(&mut game.scene, &game.session, game.hd3d.as_mut());
         game
     }
 
@@ -143,7 +143,7 @@ impl Game {
     }
 
     pub fn playing(&self) -> bool {
-        playing(&self.machine)
+        playing(&self.session)
     }
 
     pub fn menu_open(&self) -> bool {
@@ -172,8 +172,7 @@ impl Game {
     }
 
     fn render_arcade(&mut self) {
-        let bus = &self.machine.bus;
-        render_arcade_frame(&bus.shared_ram, bus.video_latch, &bus.roms, &mut self.arcade);
+        render_arcade_frame(&self.session.world.picture(), &self.session.roms, &mut self.arcade);
         self.stale = true;
     }
 
@@ -207,7 +206,7 @@ impl Game {
             pressed |= menu::TOGGLE;
         } else if !was_open && !in_game && self.starter.is_none() && pressed_now(pad::START | pad::A) {
             // On the title the pump button starts a game too.
-            set_switches(&mut self.machine, &self.settings, false);
+            set_rules(&mut self.session, &self.settings, false);
             self.starter = Some(Starter::new(1));
         }
         // Pause if the controller is unplugged or its battery dies.
@@ -219,14 +218,14 @@ impl Game {
             action = self.menu.tap(at, size, &mut self.settings, in_game);
         }
         if let Some(Action::NewGame(players)) = action {
-            set_switches(&mut self.machine, &self.settings, in_game);
+            set_rules(&mut self.session, &self.settings, in_game);
             self.motion = None;
             self.starter = Some(Starter::new(players));
         }
         if was_open && !self.menu.is_open() {
             self.wait_for_release = true;
             if !in_game && self.starter.is_none() {
-                set_switches(&mut self.machine, &self.settings, false);
+                set_rules(&mut self.session, &self.settings, false);
             }
             self.save();
         }
@@ -238,7 +237,7 @@ impl Game {
         self.renderer.insets = input.insets;
         if before.view != self.settings.view {
             // Entering a 3D view: start from the current tick, no easing.
-            refresh_scene(&mut self.scene, &self.machine, self.hd3d.as_mut());
+            refresh_scene(&mut self.scene, &self.session, self.hd3d.as_mut());
             self.motion = None;
             self.stale = true;
         }
@@ -294,20 +293,19 @@ impl Game {
             let facing = self.scene.player.map(|p| p.facing);
             let way = self.relative.joystick(steering, facing, ways, fire);
             self.renderer.keep_view = self.relative.view();
-            self.machine.bus.buttons = way | if fire { INPUT_FIRE } else { 0 };
+            self.session.buttons = way | if fire { INPUT_FIRE } else { 0 };
             if let Some(start) = self.starter.as_mut() {
-                match start.step(self.machine.bus.namco_credit, playing(&self.machine)) {
-                    Some(pressing) => self.machine.bus.buttons = pressing,
+                match start.step(self.session.credits, playing(&self.session)) {
+                    Some(pressing) => self.session.buttons = pressing,
                     None => self.starter = None,
                 }
             }
-            self.machine.run_frame();
-            let bus = &self.machine.bus;
-            self.audio.push_frame(&bus.sound_regs_tick0, &bus.sound_regs, &bus.roms.sound_wavetable);
+            self.session.tick();
+            self.audio.push_frame(&self.session.voices, &self.session.roms.sound_wavetable);
             // The scene also says which way Dig Dug faces.
             if self.renderer.mode.is_3d() {
                 self.motion = Some(Motion::of(&self.scene));
-                refresh_scene(&mut self.scene, &self.machine, self.hd3d.as_mut());
+                refresh_scene(&mut self.scene, &self.session, self.hd3d.as_mut());
             }
         }
         if ticks > 0 {
@@ -336,12 +334,12 @@ impl Game {
             ViewMode::Classic => {
                 let pw = w.min(h * ARCADE_WIDTH / ARCADE_HEIGHT).max(ARCADE_WIDTH);
                 let ph = (pw * ARCADE_HEIGHT).div_ceil(ARCADE_WIDTH);
-                let picture = self.cabinet.present(&self.machine, &self.arcade, pw, ph);
+                let picture = self.cabinet.present(&self.session, &self.arcade, pw, ph);
                 gpu.draw_picture(picture, (pw, ph), (w, h));
             }
             _ => {
                 let (pw, ph) = (w.max(ARCADE_WIDTH), h.max(ARCADE_HEIGHT));
-                let picture = self.wide.present(&self.machine, &self.arcade, pw, ph);
+                let picture = self.wide.present(&self.session, &self.arcade, pw, ph);
                 gpu.draw_picture(picture, (pw, ph), (w, h));
             }
         }
@@ -355,7 +353,7 @@ impl Game {
     /// The menu and the frame-rate counter.
     fn overlays(&self) -> Vec<Overlay> {
         let (w, h) = self.size;
-        let letters = &self.machine.bus.roms.chars_decoded;
+        let letters = &self.session.roms.chars_decoded;
         let mut list = self.menu.draw(&self.settings, self.pad.kind.map(|k| k.label()), letters, w, h);
         if self.settings.show_fps {
             let (x, y) = (w / 2 - 40, 8 + self.renderer.insets[1]);

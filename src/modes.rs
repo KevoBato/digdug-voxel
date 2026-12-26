@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use crate::crumbs::Crumbs;
 use crate::detail::{self, Detail};
 use crate::figures::{self, Figure, Figures, Model, Stand};
-use crate::hardware::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
+use crate::session::{INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT, INPUT_UP};
 use crate::light::{Glow, Lights, Shade};
 use crate::scene::{
     Cell, PlayerView, Scene, SpriteImage, ENEMY_SLOTS, EYE_BLACK, FIELD_BOTTOM, FIELD_ROWS, FIELD_TOP, H,

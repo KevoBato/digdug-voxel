@@ -6,7 +6,7 @@ $root = Resolve-Path "$PSScriptRoot\..\.."
 $work = "$root\tools\mame"
 New-Item -ItemType Directory -Force "$work\out" | Out-Null
 Push-Location $root
-cargo build --release --bin trace51 | Out-Null
+cargo build --release --features check --bin trace51 | Out-Null
 & "$root\target\release\trace51.exe" "$work\inputscript.txt" | Set-Content "$work\out\trace51_ours.txt"
 Pop-Location
 $p = Start-Process -FilePath "$root\mame_ref\mame\mame.exe" -WorkingDirectory $work -PassThru -WindowStyle Hidden `

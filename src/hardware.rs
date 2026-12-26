@@ -8,14 +8,9 @@ use crate::rom::DigDugRoms;
 use crate::timing::{CyclePacer, CPU_STEPS_PER_FRAME};
 use crate::z80::{Z80, Z80Bus};
 
-pub const INPUT_UP: u8 = 0x01;
-pub const INPUT_RIGHT: u8 = 0x02;
-pub const INPUT_DOWN: u8 = 0x04;
-pub const INPUT_LEFT: u8 = 0x08;
-pub const INPUT_FIRE: u8 = 0x10;
-pub const INPUT_START1: u8 = 0x20;
-pub const INPUT_COIN: u8 = 0x40;
-pub const INPUT_START2: u8 = 0x80;
+pub use crate::session::{
+    INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_LEFT, INPUT_RIGHT, INPUT_START1, INPUT_START2, INPUT_UP,
+};
 
 const NAMCO_NMI_DELAY: u8 = 30;
 

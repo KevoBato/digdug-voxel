@@ -2,7 +2,7 @@
 name = "digdug-re"
 version = "0.7.1"
 edition = "2021"
-description = "Native Rust translation and arcade hardware implementation of Namco's Dig Dug (1982) triple-Z80 system"
+description = "Dig Dug (1982) rewritten in Rust, with 3D views. Needs your own ROMs for its pictures and sounds"
 license = "MIT"
 default-run = "digdug"
 
@@ -10,9 +10,64 @@ default-run = "digdug"
 name = "digdug"
 path = "src/main.rs"
 
+# What follows needs the version the game was rewritten from.
 [[bin]]
 name = "analyze"
 path = "src/bin/analyze.rs"
+required-features = ["check"]
+
+[[bin]]
+name = "dumpram"
+path = "src/bin/dumpram.rs"
+required-features = ["check"]
+
+[[bin]]
+name = "replay"
+path = "src/bin/replay.rs"
+required-features = ["check"]
+
+[[bin]]
+name = "timeline"
+path = "src/bin/timeline.rs"
+required-features = ["check"]
+
+[[bin]]
+name = "trace51"
+path = "src/bin/trace51.rs"
+required-features = ["check"]
+
+[[bin]]
+name = "verify_decomp"
+path = "src/bin/verify_decomp.rs"
+required-features = ["check"]
+
+[[test]]
+name = "gameplay_scenarios"
+required-features = ["check"]
+
+[[test]]
+name = "native"
+required-features = ["check"]
+
+[[test]]
+name = "player_movement"
+required-features = ["check"]
+
+[[test]]
+name = "pump_boundaries"
+required-features = ["check"]
+
+[[test]]
+name = "pump_gameplay"
+required-features = ["check"]
+
+[[test]]
+name = "timeline_cli"
+required-features = ["check"]
+
+[[test]]
+name = "verify_cli"
+required-features = ["check"]
 
 # iOS has its own app around the library, in `ios/`.
 [target.'cfg(not(any(target_os = "ios", target_os = "linux")))'.dependencies]
@@ -41,4 +96,5 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [features]
+# Also builds the version it was rewritten from, to compare with.
 check = []

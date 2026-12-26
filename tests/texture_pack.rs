@@ -1,6 +1,6 @@
 //! Needs the user's own ROMs. The dumped art goes to a temporary folder and is deleted.
 use digdug_re::display::{DisplayOptions, WidePresenter};
-use digdug_re::hardware::DigDugMachine;
+use digdug_re::session::Session;
 use digdug_re::rom::DigDugRoms;
 use digdug_re::texture_pack::dump_art;
 use digdug_re::video::{render_arcade_frame, ARCADE_HEIGHT, ARCADE_WIDTH};
@@ -26,7 +26,7 @@ fn original_art_as_a_pack_draws_the_original_picture() {
     let mut views = [presenter(Some(&folder)), presenter(Some(&parts))];
     let mut original = presenter(None);
 
-    let mut machine = DigDugMachine::new_unbooted(roms);
+    let mut session = Session::new(roms);
     let script = include_str!("../tools/mame/pump_interaction.txt");
     let mut presses = script.lines().filter_map(|line| {
         let (buttons, frames) = line.split('#').next()?.trim().split_once(char::is_whitespace)?;
@@ -35,15 +35,15 @@ fn original_art_as_a_pack_draws_the_original_picture() {
     let mut arcade = Box::new([0; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut result = Ok(());
     for frame in 1..=1500 {
-        machine.bus.buttons = if frame < 200 { 0 } else { presses.next().unwrap_or(0) };
-        machine.run_frame();
+        session.buttons = if frame < 200 { 0 } else { presses.next().unwrap_or(0) };
+        session.tick();
         if frame % 7 != 0 {
             continue;
         }
-        render_arcade_frame(&machine.bus.shared_ram, machine.bus.video_latch, &machine.bus.roms, &mut arcade);
-        let expected = original.present(&machine, &arcade, 1280, 720).to_vec();
+        render_arcade_frame(&session.world.picture(), &session.roms, &mut arcade);
+        let expected = original.present(&session, &arcade, 1280, 720).to_vec();
         for (view, name) in views.iter_mut().zip(["whole", "parts"]) {
-            if view.present(&machine, &arcade, 1280, 720) != expected {
+            if view.present(&session, &arcade, 1280, 720) != expected {
                 result = Err(format!("{name} pack differs at frame {frame}"));
             }
         }

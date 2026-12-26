@@ -4,12 +4,12 @@ mod rom_prompt;
 use std::path::Path;
 use std::time::Instant;
 
-use digdug_re::audio::NamcoWsgAudio;
+use digdug_re::audio::Audio;
 use digdug_re::display::{monitor_size, set_fullscreen, show_scaled, DisplayOptions, WidePresenter, SCALE_MODE};
 use digdug_re::frame_clock::{FpsMeter, FrameCap, FrameClock};
 use digdug_re::gpu::Gpu;
-use digdug_re::hardware::{
-    DigDugMachine, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_RIGHT, INPUT_START1,
+use digdug_re::session::{
+    Session, INPUT_COIN, INPUT_DOWN, INPUT_FIRE, INPUT_RIGHT, INPUT_START1,
     INPUT_START2,
 };
 use digdug_re::hd3d::{refresh_scene, Hd3d};
@@ -22,7 +22,7 @@ use digdug_re::modes::{
 use digdug_re::pad::{self, PadState, Pads};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::scene::Scene;
-use digdug_re::settings::{self, playing, set_switches, Settings};
+use digdug_re::settings::{self, playing, set_rules, Settings};
 use digdug_re::texture_pack::TexturePack;
 use digdug_re::video::{
     render_arcade_frame, render_workbench_window, save_png, ARCADE_HEIGHT, ARCADE_WIDTH,
@@ -58,7 +58,7 @@ fn window_title(renderer: &ModeRenderer) -> String {
 
 /// Plays a short scripted game and saves a PNG of every view mode, so the
 /// new modes can be checked with real ROMs without a window.
-fn snapshot_modes(machine: &mut DigDugMachine, mut hd3d: Option<Hd3d>) {
+fn snapshot_modes(session: &mut Session, mut hd3d: Option<Hd3d>) {
     let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut scene = Scene::new();
     let mut wide = WidePresenter::new(false);
@@ -69,7 +69,7 @@ fn snapshot_modes(machine: &mut DigDugMachine, mut hd3d: Option<Hd3d>) {
     // Inputs follow the headless test: coin, start, then dig right and down.
     let shots = [520usize, 600, 660, 760];
     for f in 0..=*shots.last().unwrap() {
-        machine.bus.buttons = match f {
+        session.buttons = match f {
             5..=10 => INPUT_COIN,
             25..=30 => INPUT_START1,
             535..=575 => INPUT_RIGHT,
@@ -78,30 +78,22 @@ fn snapshot_modes(machine: &mut DigDugMachine, mut hd3d: Option<Hd3d>) {
             701..=720 => INPUT_FIRE,
             _ => 0,
         };
-        machine.run_frame();
+        session.tick();
         if !shots.contains(&f) {
             continue;
         }
-        render_arcade_frame(
-            &machine.bus.shared_ram,
-            machine.bus.video_latch,
-            &machine.bus.roms,
+        render_arcade_frame(&session.world.picture(), &session.roms,
             &mut arcade_fb,
         );
-        scene.update(
-            &machine.bus.shared_ram,
-            machine.bus.video_latch,
-            &machine.bus.roms,
-        );
+        scene.update(&session.world, &session.roms);
         if let Some(hd) = hd3d.as_mut() {
             hd.apply(
                 &mut scene,
-                &machine.bus.shared_ram,
-                machine.bus.video_latch,
-                &machine.bus.roms,
+                &session.world.picture(),
+                &session.roms,
             );
         }
-        let wide_frame = wide.present(machine, &arcade_fb, VIEW3D_W, VIEW3D_H);
+        let wide_frame = wide.present(session, &arcade_fb, VIEW3D_W, VIEW3D_H);
         save_png(
             &dir.join(format!("frame{f}_widescreen.png")),
             wide_frame,
@@ -208,7 +200,7 @@ fn show_picture(window: &mut Window, gpu: Option<&mut Gpu>, pixels: &[u32], w: u
 fn show_frame(
     window: &mut Window,
     mut gpu: Option<&mut Gpu>,
-    machine: &DigDugMachine,
+    session: &Session,
     arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
     window_fb: &mut [u32],
     wide: &mut WidePresenter,
@@ -240,7 +232,7 @@ fn show_frame(
         ViewMode::Classic => present(
             window,
             gpu,
-            machine,
+            session,
             arcade_fb,
             window_fb,
             bare.then_some(wide),
@@ -251,7 +243,7 @@ fn show_frame(
         ViewMode::Widescreen => present(
             window,
             gpu,
-            machine,
+            session,
             arcade_fb,
             window_fb,
             Some(wide),
@@ -323,7 +315,7 @@ fn missing_roms(err: &str) -> DigDugRoms {
 fn present(
     window: &mut Window,
     gpu: Option<&mut Gpu>,
-    machine: &DigDugMachine,
+    session: &Session,
     arcade_fb: &[u32; ARCADE_WIDTH * ARCADE_HEIGHT],
     window_fb: &mut [u32],
     wide: Option<&mut WidePresenter>,
@@ -335,7 +327,7 @@ fn present(
         // Follows resizing. A minimized window reports no size.
         let (w, h) = window.get_size();
         let (w, h) = (w.max(ARCADE_WIDTH), h.max(ARCADE_HEIGHT));
-        let frame = wide.present(machine, arcade_fb, w, h);
+        let frame = wide.present(session, arcade_fb, w, h);
         if counter.is_none() && menu.is_none() {
             return show_picture(window, gpu, frame, w, h);
         }
@@ -348,7 +340,7 @@ fn present(
         }
         show_picture(window, gpu, &copy, w, h);
     } else {
-        let fb_w = render_workbench_window(machine, arcade_fb, window_fb, show_telemetry);
+        let fb_w = render_workbench_window(session, arcade_fb, window_fb, show_telemetry);
         if let Some(text) = counter {
             draw_counter(window_fb, fb_w, WINDOW_HEIGHT, text, 8, 40, 3, COUNTER_RGB);
         }
@@ -413,14 +405,14 @@ fn main() {
     println!("[0a] ROMs loaded in {:?}", t0.elapsed());
 
     let t1 = Instant::now();
-    let mut machine = DigDugMachine::new(initial_roms);
-    println!("[0b] Machine booted to title screen in {:?}", t1.elapsed());
+    let mut session = Session::new(initial_roms);
+    println!("[0b] Title ready in {:?}", t1.elapsed());
     let mut arcade_fb = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
     let mut window_fb = vec![0u32; TELEMETRY_WINDOW_WIDTH * WINDOW_HEIGHT];
     let mut show_telemetry = false;
 
     if args.iter().any(|a| a == "--snapshot-modes") {
-        snapshot_modes(&mut machine, open_hd3d(&display));
+        snapshot_modes(&mut session, open_hd3d(&display));
         return;
     }
 
@@ -472,11 +464,10 @@ fn main() {
         println!("Running Dig Dug headless verification...");
         // Simulate inserting a coin, starting a 1-Player game, waiting for opening fanfare,
         // and then digging and firing the harpoon during active Round 1 gameplay!
-        let mut saw_harpoon = false;
-        let mut active_wsg_tick0 = 0usize;
-        let mut active_wsg_tick1 = 0usize;
+        let mut saw_hose = false;
+        let mut sounding = [0usize; 2];
         for f in 0..700 {
-            machine.bus.buttons = match f {
+            session.buttons = match f {
                 5..=10 => INPUT_COIN,
                 25..=30 => INPUT_START1,
                 535..=575 => INPUT_RIGHT,
@@ -485,43 +476,19 @@ fn main() {
                 660..=680 => INPUT_FIRE,
                 _ => 0,
             };
-            machine.run_frame();
-            let s = machine.snapshot();
-            if s.harpoon_active {
-                saw_harpoon = true;
-            }
-            if (machine.bus.sound_regs_tick0[0x15] & 0x0F) > 0
-                || (machine.bus.sound_regs_tick0[0x1A] & 0x0F) > 0
-                || (machine.bus.sound_regs_tick0[0x1F] & 0x0F) > 0
-            {
-                active_wsg_tick0 += 1;
-            }
-            if (machine.bus.sound_regs[0x15] & 0x0F) > 0
-                || (machine.bus.sound_regs[0x1A] & 0x0F) > 0
-                || (machine.bus.sound_regs[0x1F] & 0x0F) > 0
-            {
-                active_wsg_tick1 += 1;
+            session.tick();
+            saw_hose |= session.world.shooting();
+            for (sounding, voices) in sounding.iter_mut().zip(&session.voices) {
+                *sounding += usize::from(voices.iter().any(|v| v.volume > 0));
             }
         }
-        println!(
-            "  Saw harpoon fire: {} | 120Hz WSG ticks active: ({}, {})",
-            saw_harpoon, active_wsg_tick0, active_wsg_tick1
-        );
-        assert!(
-            saw_harpoon,
-            "Harpoon / pump must fire and extend during active gameplay!"
-        );
-        assert!(
-            active_wsg_tick0 > 100 && active_wsg_tick1 > 100,
-            "Both 120Hz sub-frame Sound CPU ticks must produce active Namco WSG audio!"
-        );
-        render_arcade_frame(
-            &machine.bus.shared_ram,
-            machine.bus.video_latch,
-            &machine.bus.roms,
+        println!("  Saw the hose: {saw_hose} | half ticks with sound: {sounding:?}");
+        assert!(saw_hose, "the hose must come out during play");
+        assert!(sounding.iter().all(|n| *n > 100), "both halves of a tick must have sound");
+        render_arcade_frame(&session.world.picture(), &session.roms,
             &mut arcade_fb,
         );
-        let fb_w = render_workbench_window(&machine, &arcade_fb, &mut window_fb, true);
+        let fb_w = render_workbench_window(&session, &arcade_fb, &mut window_fb, true);
         assert_eq!(fb_w, TELEMETRY_WINDOW_WIDTH);
         if args.iter().any(|a| a == "--update-screenshots") {
             let _ = std::fs::create_dir_all("docs");
@@ -534,7 +501,7 @@ fn main() {
             .expect("Failed to write docs/screenshot_inspector.png");
         }
 
-        let fb_w_clean = render_workbench_window(&machine, &arcade_fb, &mut window_fb, false);
+        let fb_w_clean = render_workbench_window(&session, &arcade_fb, &mut window_fb, false);
         assert_eq!(fb_w_clean, ARCADE_WINDOW_WIDTH);
         if args.iter().any(|a| a == "--update-screenshots") {
             save_png(
@@ -547,50 +514,13 @@ fn main() {
         }
 
         let lit_arcade_pixels = arcade_fb.iter().filter(|&&px| px != 0).count();
-        let snap = machine.snapshot();
+        let world = &session.world;
         println!(
-            "  Frame #{}: game_started={}, CPU0 PC=${:04X}, CPU1 PC=${:04X}, CPU2 PC=${:04X}",
-            machine.frame_count,
-            machine.bus.game_started,
-            machine.cpus[0].pc,
-            machine.cpus[1].pc,
-            machine.cpus[2].pc
+            "  Tick {}: {lit_arcade_pixels} lit pixels, round {}, {} lives, best score {}",
+            session.ticks, world.players[0].round, world.players[0].lives, world.best_score
         );
-        println!("  Subroutine calls: {}", machine.decomp.total_rust_calls,);
-        println!(
-            "  Call breakdown -> RST $08/$10: {}, harpoon_inflate_pop: {}, rock_physics: {}, ghost_dig_ai: {}, bcd_score_1up: {}, dirt_init: {}, hud_lives: {}, round_adv: {}, monster_spd: {}, wsg_snd: {}",
-            machine.decomp.rst_table_calls,
-            machine.decomp.harpoon_pump_calls,
-            machine.decomp.rock_physics_calls,
-            machine.decomp.ghost_dig_ai_calls,
-            machine.decomp.bcd_score_calls,
-            machine.decomp.dirt_init_calls,
-            machine.decomp.hud_lives_calls,
-            machine.decomp.round_advance_calls,
-            machine.decomp.monster_speed_calls,
-            machine.decomp.sound_engine_calls,
-        );
-        println!(
-            "  Arcade CRT lit pixels: {} / {} (Active enemies: {}, Round: {}, Lives: {}, High Score: {})",
-            lit_arcade_pixels,
-            ARCADE_WIDTH * ARCADE_HEIGHT,
-            snap.active_enemies,
-            snap.p1_round,
-            snap.p1_lives,
-            snap.high_score
-        );
-        assert!(
-            machine.bus.game_started,
-            "Machine should have passed power-on self-test!"
-        );
-        assert!(
-            lit_arcade_pixels > 1000,
-            "Arcade CRT framebuffer should have rendered title/in-game graphics!"
-        );
-        assert!(
-            machine.decomp.total_rust_calls > 100,
-            "Subroutines should be actively executing!"
-        );
+        assert!(world.playing, "a game must be on");
+        assert!(lit_arcade_pixels > 1000, "the picture must show the game");
         println!("Headless verification PASSED!");
         return;
     }
@@ -612,7 +542,7 @@ fn main() {
     });
     let mut renderer = ModeRenderer::new(mode);
     settings.apply(&mut renderer);
-    set_switches(&mut machine, &settings, false);
+    set_rules(&mut session, &settings, false);
     let mut scene = Scene::new();
     let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];
     let mut relative = RelativeControls::default();
@@ -711,19 +641,16 @@ fn main() {
     }
 
     // Immediately render and present the first frame so the window appears on screen right away!
-    render_arcade_frame(
-        &machine.bus.shared_ram,
-        machine.bus.video_latch,
-        &machine.bus.roms,
+    render_arcade_frame(&session.world.picture(), &session.roms,
         &mut arcade_fb,
     );
     if renderer.mode.is_3d() {
-        refresh_scene(&mut scene, &machine, hd3d.as_mut());
+        refresh_scene(&mut scene, &session, hd3d.as_mut());
     }
     show_frame(
         &mut window,
         gpu.as_mut(),
-        &machine,
+        &session,
         &arcade_fb,
         &mut window_fb,
         &mut wide,
@@ -757,10 +684,10 @@ fn main() {
     }
 
     println!(
-        "[2/3] ({:?}) Starting Background Namco WSG Audio Thread...",
+        "[2/3] ({:?}) Starting the sound...",
         t0.elapsed()
     );
-    let mut audio = NamcoWsgAudio::new();
+    let mut audio = Audio::new();
     let test_window_frames = args.iter().any(|a| a == "--test-window");
     let mut loop_frames = 0u32;
     let mut clock = FrameClock::new(settings.frame_cap(), Instant::now());
@@ -803,14 +730,14 @@ fn main() {
         way = pad.direction(way, settings.dead_zone as f32 / 100.0);
         let before = settings.clone();
         let was_open = menu.is_open();
-        let in_game = playing(&machine);
+        let in_game = playing(&session);
 
         let mut pressed = presses.of(menu_keys(&window, &pad, way), frame_dt);
         if pad_pressed(pad::START) {
             if was_open || in_game {
                 pressed |= menu::TOGGLE;
             } else if starter.is_none() {
-                set_switches(&mut machine, &settings, false);
+                set_rules(&mut session, &settings, false);
                 starter = Some(Starter::new(1));
             }
         }
@@ -821,7 +748,7 @@ fn main() {
         }
         match menu.press(pressed, &mut settings, in_game) {
             Some(Action::NewGame(players)) => {
-                set_switches(&mut machine, &settings, in_game);
+                set_rules(&mut session, &settings, in_game);
                 prev_motion = None;
                 starter = Some(Starter::new(players));
             }
@@ -831,7 +758,7 @@ fn main() {
         if was_open && !menu.is_open() {
             wait_for_release = true;
             if !in_game && starter.is_none() {
-                set_switches(&mut machine, &settings, false);
+                set_rules(&mut session, &settings, false);
             }
             if settings != saved {
                 settings.save(settings_file);
@@ -929,7 +856,7 @@ fn main() {
             }
             // Entering a 3D view: start from the current tick, no easing.
             if renderer.mode.is_3d() {
-                refresh_scene(&mut scene, &machine, hd3d.as_mut());
+                refresh_scene(&mut scene, &session, hd3d.as_mut());
                 prev_motion = None;
             }
         }
@@ -991,12 +918,12 @@ fn main() {
             }
         }
 
-        // Warm-reset cabinet on [R] (preserving non-volatile ER2055 EAROM high-score chip)
+        // [R] goes back to the title. The best scores stay.
         if !menu.is_open() && window.is_key_pressed(Key::R, KeyRepeat::No) {
-            machine.warm_reset();
+            session.restart(settings.rules());
         }
 
-        // Arcade cabinet inputs (4-way priority on joystick)
+        // What the player does
         let mut buttons = 0u8;
         let steering = renderer.steering();
         let mut ways = [
@@ -1039,30 +966,23 @@ fn main() {
             // Read every tick, as each one can turn Dig Dug.
             let fire = buttons & INPUT_FIRE != 0;
             let facing = scene.player.map(|p| p.facing);
-            machine.bus.buttons = buttons | relative.joystick(steering, facing, ways, fire);
+            session.buttons = buttons | relative.joystick(steering, facing, ways, fire);
             renderer.keep_view = relative.view();
             if let Some(start) = starter.as_mut() {
-                match start.step(machine.bus.namco_credit, playing(&machine)) {
-                    Some(pressing) => machine.bus.buttons = pressing,
+                match start.step(session.credits, playing(&session)) {
+                    Some(pressing) => session.buttons = pressing,
                     None => starter = None,
                 }
             }
-            machine.run_frame();
-            audio.push_frame(
-                &machine.bus.sound_regs_tick0,
-                &machine.bus.sound_regs,
-                &machine.bus.roms.sound_wavetable,
-            );
+            session.tick();
+            audio.push_frame(&session.voices, &session.roms.sound_wavetable);
             if in_3d {
                 prev_motion = Some(Motion::of(&scene));
-                refresh_scene(&mut scene, &machine, hd3d.as_mut());
+                refresh_scene(&mut scene, &session, hd3d.as_mut());
             }
         }
         if ticks > 0 {
-            render_arcade_frame(
-                &machine.bus.shared_ram,
-                machine.bus.video_latch,
-                &machine.bus.roms,
+            render_arcade_frame(&session.world.picture(), &session.roms,
                 &mut arcade_fb,
             );
         }
@@ -1082,12 +1002,12 @@ fn main() {
         let menu_changed = pressed != 0 || was_open != menu.is_open() || pad.kind != last_pad.kind;
         let fresh = ticks > 0 || before != settings || menu_changed || size != last_size;
         (last_size, last_pad) = (size, pad);
-        let letters = &machine.bus.roms.chars_decoded;
+        let letters = &session.roms.chars_decoded;
         let paint = |w: usize, h: usize| menu.draw(&settings, pad.kind.map(|k| k.label()), letters, w, h);
         show_frame(
             &mut window,
             gpu.as_mut(),
-            &machine,
+            &session,
             &arcade_fb,
             &mut window_fb,
             &mut wide,

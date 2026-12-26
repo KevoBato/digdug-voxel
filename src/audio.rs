@@ -15,15 +15,18 @@ use windows_sys::Win32::Media::Audio::{
     WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_PCM, WAVE_MAPPER, WHDR_DONE,
 };
 
+use crate::native::sound::Voice;
+
 pub const SAMPLE_RATE: u32 = 44_100;
-const SAMPLES_PER_120HZ_TICK: usize = (SAMPLE_RATE as usize) / 120; // 367 samples per 120Hz Sound CPU NMI tick (~8.33ms)
+const SAMPLES_PER_120HZ_TICK: usize = (SAMPLE_RATE as usize) / 120; // 367 samples in half a tick (~8.33ms)
 #[cfg(windows)]
 const NUM_BUFFERS: usize = 6; // 6 * 8.33ms = ~50ms ring buffer lookahead
-const WSG_CLOCK: u64 = 96_000; // 18.432 MHz / 6 / 32
+/// Steps through a wave in a second at a pitch of one.
+const WAVE_CLOCK: u64 = 96_000;
 
-struct SharedWsgState {
-    tick_queue: VecDeque<[u8; 32]>,
-    last_regs: [u8; 32],
+struct Shared {
+    tick_queue: VecDeque<[Voice; 3]>,
+    last: [Voice; 3],
     wavetable: [[u8; 32]; 8],
     active: bool,
     /// Loudness from 0 to 10.
@@ -31,12 +34,12 @@ struct SharedWsgState {
     paused: bool,
 }
 
-/// Turns the queued register ticks into sound, however many samples at a time
+/// Turns the queued ticks into sound, however many samples at a time
 /// the sound system asks for.
 pub struct Synth {
-    state: Arc<Mutex<SharedWsgState>>,
+    state: Arc<Mutex<Shared>>,
     phase: [u32; 3],
-    regs: [u8; 32],
+    voices: [Voice; 3],
     wavetable: [[u8; 32]; 8],
     volume: i32,
     /// Samples left of the current tick.
@@ -44,8 +47,8 @@ pub struct Synth {
 }
 
 impl Synth {
-    fn new(state: Arc<Mutex<SharedWsgState>>) -> Self {
-        Self { state, phase: [0; 3], regs: [0; 32], wavetable: [[8; 32]; 8], volume: 0, left: 0 }
+    fn new(state: Arc<Mutex<Shared>>) -> Self {
+        Self { state, phase: [0; 3], voices: Default::default(), wavetable: [[8; 32]; 8], volume: 0, left: 0 }
     }
 
     fn next_tick(&mut self) {
@@ -54,7 +57,7 @@ impl Synth {
             self.volume = 0;
             return;
         };
-        self.regs = guard.tick_queue.pop_front().unwrap_or(guard.last_regs);
+        self.voices = guard.tick_queue.pop_front().unwrap_or(guard.last);
         self.wavetable = guard.wavetable;
         self.volume = if guard.paused || !guard.active { 0 } else { guard.volume };
     }
@@ -77,15 +80,10 @@ impl Synth {
             buf.fill(0);
             return;
         }
-        let r = &self.regs;
-        let nibbles = |from: usize, to: usize, shift: u32| -> u32 {
-            (from..=to).enumerate().map(|(i, at)| (u32::from(r[at]) & 0x0F) << (shift + 4 * i as u32)).sum()
-        };
-        // Only the first voice has the lowest four bits of pitch.
-        let freqs = [nibbles(0x10, 0x14, 0), nibbles(0x16, 0x19, 4), nibbles(0x1B, 0x1E, 4)];
-        let waves = [0x05, 0x0A, 0x0F].map(|at: usize| usize::from(r[at] & 0x07));
-        let vols = [0x15, 0x1A, 0x1F].map(|at: usize| i32::from(r[at] & 0x0F));
-        let steps_fp8 = freqs.map(|f| ((u64::from(f) * WSG_CLOCK * 256) / u64::from(SAMPLE_RATE)) as u32);
+        let freqs = self.voices.map(|v| u32::from(v.pitch) << 4);
+        let waves = self.voices.map(|v| usize::from(v.wave & 7));
+        let vols = self.voices.map(|v| i32::from(v.volume & 15));
+        let steps_fp8 = freqs.map(|f| ((u64::from(f) * WAVE_CLOCK * 256) / u64::from(SAMPLE_RATE)) as u32);
         for sample_out in buf.iter_mut() {
             let mut mix: i32 = 0;
             for ch in 0..3 {
@@ -101,22 +99,21 @@ impl Synth {
     }
 }
 
-pub struct NamcoWsgAudio {
-    state: Arc<Mutex<SharedWsgState>>,
+pub struct Audio {
+    state: Arc<Mutex<Shared>>,
     running: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     _player: Option<crate::sdl::Player>,
 }
 
-impl NamcoWsgAudio {
-    /// Spawns a dedicated 120 Hz Namco WSG hardware synthesizer thread.
-    /// Consumes both 120 Hz Sound CPU NMI register ticks per 60 Hz video frame and keeps
-    /// 6 `waveOut` buffers continuously queued so audio never underruns or drops half-frame notes.
+impl Audio {
+    /// Starts a thread that plays both halves of each tick, and keeps 6
+    /// `waveOut` buffers queued so the sound never stops short.
     /// On Linux, SDL has such a thread and asks for the sound.
     pub fn new() -> Self {
-        let state = Arc::new(Mutex::new(SharedWsgState {
+        let state = Arc::new(Mutex::new(Shared {
             tick_queue: VecDeque::with_capacity(12),
-            last_regs: [0u8; 32],
+            last: Default::default(),
             wavetable: [[8u8; 32]; 8],
             active: false,
             volume: 10,
@@ -234,8 +231,7 @@ impl NamcoWsgAudio {
     #[inline(always)]
     pub fn push_frame(
         &mut self,
-        sound_regs_tick0: &[u8; 32],
-        sound_regs_tick1: &[u8; 32],
+        halves: &[[Voice; 3]; 2],
         wavetable: &[[u8; 32]; 8],
     ) {
         if let Ok(mut guard) = self.state.lock() {
@@ -247,14 +243,13 @@ impl NamcoWsgAudio {
                 guard.tick_queue.pop_front();
                 guard.tick_queue.pop_front();
             }
-            guard.tick_queue.push_back(*sound_regs_tick0);
-            guard.tick_queue.push_back(*sound_regs_tick1);
-            guard.last_regs = *sound_regs_tick1;
+            guard.tick_queue.extend(halves);
+            guard.last = halves[1];
         }
     }
 }
 
-impl Drop for NamcoWsgAudio {
+impl Drop for Audio {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
     }
@@ -265,28 +260,25 @@ mod tests {
     use super::*;
 
     /// A few ticks of a steady tone on all three voices.
-    fn tone() -> NamcoWsgAudio {
-        let state = SharedWsgState {
+    fn tone() -> Audio {
+        let state = Shared {
             tick_queue: VecDeque::new(),
-            last_regs: [0; 32],
+            last: Default::default(),
             wavetable: [[8; 32]; 8],
             active: false,
             volume: 10,
             paused: false,
         };
         let running = Arc::new(AtomicBool::new(true));
-        let mut audio = NamcoWsgAudio {
+        let mut audio = Audio {
             state: Arc::new(Mutex::new(state)),
             running,
             #[cfg(target_os = "linux")]
             _player: None,
         };
-        let mut regs = [0u8; 32];
-        for at in [0x12, 0x17, 0x1D, 0x15, 0x1A, 0x1F] {
-            regs[at] = 9;
-        }
+        let voices = [0x90, 0x90, 0x900].map(|pitch| Voice { pitch, volume: 9, wave: 0 });
         let wave: [u8; 32] = std::array::from_fn(|i| if i < 16 { 15 } else { 0 });
-        audio.push_frame(&regs, &regs, &[wave; 8]);
+        audio.push_frame(&[voices; 2], &[wave; 8]);
         audio
     }
 

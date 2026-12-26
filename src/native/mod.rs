@@ -15,6 +15,7 @@ mod score;
 pub mod sound;
 mod title;
 mod veggie;
+pub mod watch;
 
 use std::sync::Arc;
 
@@ -103,6 +104,13 @@ pub struct Sprite {
 impl Sprite {
     fn put(&mut self, x: u8, y: u8) {
         (self.x, self.y) = (x, y);
+    }
+
+    /// Where its top left corner is on the screen. What goes out at the top
+    /// comes back at the bottom.
+    pub fn place(&self) -> (i32, i32) {
+        let y = i32::from(self.y.wrapping_add(0x37)) - 39;
+        (i32::from(self.x) - 16, if y < 16 { y + 256 } else { y })
     }
 
     fn show(&mut self, code: u8, colour: u8) {
@@ -522,6 +530,16 @@ impl World {
         };
         w.first_picture();
         w.show();
+        w
+    }
+
+    /// A new title with other rules, and the best scores from before.
+    pub fn restarted(&self, rules: Rules) -> Self {
+        let mut w = Self::new(self.tables.clone(), rules);
+        w.best = self.best;
+        w.best_score = w.best[0].score;
+        w.write_high_score();
+        w.draw_best_score();
         w
     }
 

@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::frame_clock::FrameCap;
-use crate::hardware::DigDugMachine;
 use crate::modes::{ModeRenderer, ViewMode, VoxelCamera, Zoom, MAX_CURVE};
+use crate::native::Rules;
+use crate::session::Session;
 
 pub const FILE: &str = "digdug-settings.txt";
 
@@ -23,10 +24,9 @@ pub fn default_file() -> PathBuf {
 
 /// Frame rates the menu offers; 0 is unlimited.
 pub const FRAME_RATES: [u32; 7] = [0, 60, 90, 120, 144, 165, 240];
-/// Lives and difficulties the cabinet's switches offer, easiest first, with
-/// their switch values.
-pub const LIVES: [(u8, u8); 4] = [(1, 0x00), (2, 0x40), (3, 0x80), (5, 0xC0)];
-pub const DIFFICULTIES: [(&str, u8); 4] = [("EASY", 0), ("MEDIUM", 2), ("HARD", 1), ("HARDEST", 3)];
+/// Lives and difficulties the arcade game offered, easiest first.
+pub const LIVES: [u8; 4] = [1, 2, 3, 5];
+pub const DIFFICULTIES: [&str; 4] = ["EASY", "MEDIUM", "HARD", "HARDEST"];
 pub const MAX_VOLUME: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,9 +123,9 @@ impl Settings {
                 "fps" => s.fps = number(s.fps, 1000),
                 "show_fps" => s.show_fps = on(s.show_fps),
                 "volume" => s.volume = number(s.volume, MAX_VOLUME),
-                "lives" => s.lives = LIVES.iter().position(|l| l.0.to_string() == value).unwrap_or(s.lives),
+                "lives" => s.lives = LIVES.iter().position(|l| l.to_string() == value).unwrap_or(s.lives),
                 "difficulty" => {
-                    let at = DIFFICULTIES.iter().position(|d| d.0.eq_ignore_ascii_case(value));
+                    let at = DIFFICULTIES.iter().position(|d| d.eq_ignore_ascii_case(value));
                     s.difficulty = at.unwrap_or(s.difficulty);
                 }
                 "dead_zone" => s.dead_zone = number(s.dead_zone, 90).max(5),
@@ -152,8 +152,8 @@ impl Settings {
             ("fps", self.fps.to_string()),
             ("show_fps", on(self.show_fps).into()),
             ("volume", self.volume.to_string()),
-            ("lives", LIVES[self.lives].0.to_string()),
-            ("difficulty", DIFFICULTIES[self.difficulty].0.to_lowercase()),
+            ("lives", LIVES[self.lives].to_string()),
+            ("difficulty", DIFFICULTIES[self.difficulty].to_lowercase()),
             ("dead_zone", self.dead_zone.to_string()),
         ]
         .iter()
@@ -204,24 +204,22 @@ impl Settings {
         if self.fps == 0 { FrameCap::Unlimited } else { FrameCap::Fps(f64::from(self.fps)) }
     }
 
-    /// The cabinet's switches with these lives and difficulty.
-    pub fn switches(&self, [a, b]: [u8; 2]) -> [u8; 2] {
-        [a & 0x3F | LIVES[self.lives].1, b & !0x03 | DIFFICULTIES[self.difficulty].1]
+    pub fn rules(&self) -> Rules {
+        Rules { lives: LIVES[self.lives], difficulty: self.difficulty as u8, ..Rules::default() }
     }
 }
 
 /// True while someone is playing, rather than the title or its demo.
-pub fn playing(machine: &DigDugMachine) -> bool {
-    machine.bus.shared_ram[0x400] & 0x40 != 0
+pub fn playing(session: &Session) -> bool {
+    session.world.playing
 }
 
-/// Sets the cabinet's switches as chosen. The game reads them only when it
-/// powers up, so it restarts if they changed or a game must end.
-pub fn set_switches(machine: &mut DigDugMachine, settings: &Settings, restart: bool) {
-    let switches = settings.switches(machine.bus.dip_switches);
-    if restart || switches != machine.bus.dip_switches {
-        machine.bus.dip_switches = switches;
-        machine.warm_reset();
+/// Makes the game follow these settings. It starts over if they changed or
+/// a game must end.
+pub fn set_rules(session: &mut Session, settings: &Settings, restart: bool) {
+    let rules = settings.rules();
+    if restart || rules != session.world.rules {
+        session.restart(rules);
     }
 }
 
@@ -261,9 +259,9 @@ mod tests {
     }
 
     #[test]
-    fn default_switches_are_the_cabinets_own() {
-        assert_eq!(Settings::default().switches([0x99, 0x24]), [0x99, 0x24]);
+    fn the_game_follows_the_settings() {
+        assert_eq!(Settings::default().rules(), Rules::default());
         let s = Settings { lives: 3, difficulty: 3, ..Settings::default() };
-        assert_eq!(s.switches([0x99, 0x24]), [0xD9, 0x27]);
+        assert_eq!((s.rules().lives, s.rules().difficulty), (5, 3));
     }
 }

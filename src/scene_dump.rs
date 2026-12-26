@@ -1,14 +1,14 @@
 //! `digdug --dump-scene N`: play N frames without a window and print the scene as JSON.
 //!
-//! The reader is deliberately private to this debugging tool. It only reads machine
-//! state. Coordinates are arcade pixels of the 224x288 picture (top-left of a 16x16
+//! The reader is deliberately private to this debugging tool. Coordinates are arcade pixels of the 224x288 picture (top-left of a 16x16
 //! body), converted from actor coordinates with `x - 16`, `y + 16`.
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::decomp::{MonsterStatus, RockStatus};
+use crate::native::watch::{MonsterStatus, RockStatus};
+use crate::native::{who, Backdrop, Picture};
 use crate::display::{DisplayOptions, WidePresenter};
-use crate::hardware::DigDugMachine;
+use crate::session::Session;
 use crate::rom::DigDugRoms;
 use crate::video::{render_arcade_frame, save_png, ARCADE_HEIGHT, ARCADE_WIDTH, TILEADDR};
 
@@ -16,7 +16,7 @@ pub const USAGE: &str = "\
 digdug --dump-scene FRAMES [--scene-script FILE] [--output FILE]
        [--screenshot FILE.png [--window-size WxH] [--integer-scale] [--texture-pack FOLDER]]
 
-Runs FRAMES frames from power-on without a window and prints the scene as JSON.
+Runs FRAMES frames from the title on without a window and prints the scene as JSON.
 By default a coin and 1P start are pressed from frame 200. A script replaces those
 presses: each line is `<hex buttons> <frames>`, also starting at frame 200.";
 
@@ -24,7 +24,7 @@ const MAX_FRAMES: u64 = 100_000;
 const SCRIPT_START: u64 = 200;
 const DEFAULT_SCRIPT: &str = "00 5\n40 6\n00 14\n20 6\n";
 
-// Fixed hardware sprite slots. Sprite RAM trails actor coordinates by up to a frame.
+// Which sprites they are.
 const PLAYER_SLOT: usize = 17;
 const ROCK_SLOT: usize = 30;
 const ENEMY_SLOT: usize = 50;
@@ -127,7 +127,7 @@ struct Scene {
     lives: [u8; 2],
     scores: [u32; 2],
     high_score: u32,
-    credits_bcd: u8,
+    credits: u8,
     cells: [[Cell; 28]; 36],
     codes: [[u8; 28]; 36],
     rows: Vec<RowColors>,
@@ -151,44 +151,40 @@ fn screen(x: u8, y: u8) -> (i32, i32) {
     (i32::from(x) - 16, i32::from(y) + 16)
 }
 
-fn sprite(ram: &[u8; 0x2000], slot: usize) -> Option<Sprite> {
-    let at = slot * 2;
-    if ram[0x1B81 + at] & 2 != 0 || ram[0x1380 + at] == 0 {
+fn sprite(picture: &Picture, slot: usize) -> Option<Sprite> {
+    let s = &picture.sprites[slot];
+    if s.x == 0 {
         return None;
     }
-    let code = ram[0x0B80 + at];
-    let mut flags = ram[0x1B80 + at] & 0x0F;
+    let code = s.code;
+    let mut flags = s.flip;
     if code & 0x80 != 0 {
         flags |= 0x0C;
     }
-    // Same wrap as `render_arcade_frame`.
-    let mut y = i32::from(ram[0x1381 + at]) - 39;
-    if y < 16 {
-        y += 256;
-    }
+    let (x, y) = s.place();
     let extent = |bit: u8| if flags & bit != 0 { 32 } else { 16 };
     Some(Sprite {
         slot,
         code,
-        color: ram[0x0B81 + at] & 0x3F,
+        color: s.colour & 0x3F,
         flags,
-        x: i32::from(ram[0x1380 + at]) - 16,
+        x,
         y,
         size: (extent(8), extent(4)),
     })
 }
 
-fn row_colors(roms: &DigDugRoms, latch: u8, row: usize) -> RowColors {
-    if latch & 0x08 != 0 {
+fn row_colors(roms: &DigDugRoms, backdrop: Backdrop, row: usize) -> RowColors {
+    if backdrop.black {
         return RowColors { layer: None, base: 0, accent: 0 };
     }
-    let map = usize::from(latch & 3);
+    let map = usize::from(backdrop.map);
     let mut counts: Vec<(u32, usize)> = Vec::new();
     let mut group = 0;
     for &address in &TILEADDR[row] {
         let tile = usize::from(roms.gfx4_playfield[usize::from(address) + map * 0x400]);
         group = tile >> 4;
-        let colors = &roms.tile_clut_rgb[(usize::from(latch & 0x30) + group) & 0x3F];
+        let colors = &roms.tile_clut_rgb[(16 * usize::from(backdrop.colours) + group) & 0x3F];
         for &pen in roms.bgtiles_decoded[tile].iter().flatten() {
             let color = colors[usize::from(pen & 3)];
             match counts.iter_mut().find(|(c, _)| *c == color) {
@@ -207,35 +203,36 @@ fn row_colors(roms: &DigDugRoms, latch: u8, row: usize) -> RowColors {
     RowColors { layer, base: counts[0].0, accent: counts.get(1).unwrap_or(&counts[0]).0 }
 }
 
-fn read_scene(machine: &DigDugMachine) -> Scene {
-    let ram = &machine.bus.shared_ram;
-    let byte = |address: usize| ram[address - 0x8000];
-    let snap = machine.snapshot();
+fn read_scene(session: &Session) -> Scene {
+    let (world, picture) = (&session.world, &session.world.picture());
+    let now = world.watch();
+    let me = world.sprites[who::DIGGER];
     let codes: [[u8; 28]; 36] =
-        std::array::from_fn(|r| std::array::from_fn(|c| ram[usize::from(TILEADDR[r][c])]));
+        std::array::from_fn(|r| std::array::from_fn(|c| picture.tiles[usize::from(TILEADDR[r][c])]));
     let cells = std::array::from_fn(|r| std::array::from_fn(|c| Cell::classify(r, codes[r][c])));
 
     // X is 0 or $F1 while the player is off the field (setup and after a death).
-    let player = (!matches!(snap.digdug_x, 0 | 0xF1)).then(|| {
-        let (x, y) = screen(snap.digdug_x, snap.digdug_y);
+    let player = (!matches!(me.x, 0 | 0xF1)).then(|| {
+        let (x, y) = screen(me.x, me.y);
         Player {
             x,
             y,
-            facing: facing(byte(0x85AE)),
-            digging: snap.digdug_digging,
-            harpoon: snap.harpoon_active,
-            sprite: sprite(ram, PLAYER_SLOT),
+            facing: facing(world.digger.way),
+            digging: now.digging,
+            harpoon: world.shooting(),
+            sprite: sprite(picture, PLAYER_SLOT),
         }
     });
 
     let enemies = (0..8)
-        .filter(|&i| snap.monster_x[i] != 0)
+        .filter(|&i| now.monsters[i].here())
         .map(|i| {
-            let (x, y) = screen(snap.monster_x[i], snap.monster_y[i]);
+            let m = &world.monsters[i];
+            let (x, y) = screen(m.x, m.y);
             Enemy {
                 slot: i,
-                kind: if snap.monster_type_mask & (1 << i) != 0 { "fygar" } else { "pooka" },
-                state: match snap.monster_status[i] {
+                kind: if m.fygar { "fygar" } else { "pooka" },
+                state: match now.monsters[i] {
                     MonsterStatus::Unused => "unused",
                     MonsterStatus::DefeatedPopped => "defeated_popped",
                     MonsterStatus::DefeatedCrushed => "defeated_crushed",
@@ -248,20 +245,20 @@ fn read_scene(machine: &DigDugMachine) -> Scene {
                     MonsterStatus::Popping => "popping",
                     MonsterStatus::Crushed => "crushed",
                 },
-                ghosting: snap.monster_ghost_mask & (1 << i) != 0,
-                inflation: snap.monster_inflate[i],
+                ghosting: m.ghost,
+                inflation: m.air,
                 x,
                 y,
-                facing: facing(byte(0x8533 + i * 16)),
-                sprite: sprite(ram, ENEMY_SLOT + i),
+                facing: facing(m.way),
+                sprite: sprite(picture, ENEMY_SLOT + i),
             }
         })
         .collect();
 
     let rocks = (0..8)
-        .filter(|&i| snap.rock_x[i] != 0)
+        .filter(|&i| world.rocks[i].x != 0)
         .filter_map(|i| {
-            let state = match snap.rock_status[i] {
+            let state = match now.rocks[i] {
                 RockStatus::Unused => return None,
                 RockStatus::Resting => "resting",
                 RockStatus::Wobbling => "wobbling",
@@ -269,28 +266,28 @@ fn read_scene(machine: &DigDugMachine) -> Scene {
                 RockStatus::Shattering => "shattering",
                 RockStatus::Shattered => "shattered",
             };
-            let (x, y) = screen(snap.rock_x[i], snap.rock_y[i]);
-            Some(Rock { slot: i, state, x, y, sprite: sprite(ram, ROCK_SLOT + i) })
+            let (x, y) = screen(world.rocks[i].x, world.rocks[i].y);
+            Some(Rock { slot: i, state, x, y, sprite: sprite(picture, ROCK_SLOT + i) })
         })
         .collect();
 
     Scene {
-        frame: machine.frame_count,
-        in_game: snap.in_game,
-        attract_demo: snap.attract_demo,
-        active_player: snap.active_player,
-        round: snap.active_round,
-        lives: [snap.p1_lives, snap.p2_lives],
-        scores: [snap.p1_score, snap.p2_score],
-        high_score: snap.high_score,
-        credits_bcd: snap.credits_bcd,
+        frame: session.ticks,
+        in_game: world.playing,
+        attract_demo: world.demo,
+        active_player: world.turn as u8 + 1,
+        round: now.round,
+        lives: world.players.map(|p| p.lives),
+        scores: world.players.map(|p| p.score),
+        high_score: world.best_score,
+        credits: session.credits,
         cells,
         codes,
-        rows: (0..36).map(|r| row_colors(&machine.bus.roms, machine.bus.video_latch, r)).collect(),
+        rows: (0..36).map(|r| row_colors(&session.roms, picture.backdrop, r)).collect(),
         player,
         enemies,
         rocks,
-        sprites: (0..64).filter_map(|slot| sprite(ram, slot)).collect(),
+        sprites: (0..64).filter_map(|slot| sprite(picture, slot)).collect(),
     }
 }
 
@@ -325,9 +322,9 @@ impl Scene {
         let _ = write!(
             out,
             "{{\n  \"frame\": {}, \"in_game\": {}, \"attract_demo\": {}, \"active_player\": {}, \"round\": {},\n  \
-             \"lives\": {:?}, \"scores\": {:?}, \"high_score\": {}, \"credits_bcd\": {},\n",
+             \"lives\": {:?}, \"scores\": {:?}, \"high_score\": {}, \"credits\": {},\n",
             self.frame, self.in_game, self.attract_demo, self.active_player, self.round,
-            self.lives, self.scores, self.high_score, self.credits_bcd
+            self.lives, self.scores, self.high_score, self.credits
         );
         let _ = writeln!(
             out,
@@ -390,11 +387,11 @@ fn parse_script(source: &str) -> Result<Script, String> {
     Ok(steps)
 }
 
-fn play(machine: &mut DigDugMachine, script: &Script, frames: u64) {
+fn play(session: &mut Session, script: &Script, frames: u64) {
     let mut presses = script.iter().flat_map(|&(buttons, n)| (0..n).map(move |_| buttons));
     for frame in 1..=frames {
-        machine.bus.buttons = if frame < SCRIPT_START { 0 } else { presses.next().unwrap_or(0) };
-        machine.run_frame();
+        session.buttons = if frame < SCRIPT_START { 0 } else { presses.next().unwrap_or(0) };
+        session.tick();
     }
 }
 
@@ -435,18 +432,18 @@ fn dump(args: &[String]) -> Result<(), String> {
         None => parse_script(DEFAULT_SCRIPT)?,
     };
     let roms = DigDugRoms::load_from_extracted_dir(Path::new("roms/extracted"))?;
-    let mut machine = DigDugMachine::new_unbooted(roms);
-    play(&mut machine, &script, options.frames);
+    let mut session = Session::new(roms);
+    play(&mut session, &script, options.frames);
 
     if let Some(path) = &options.screenshot {
         let mut arcade = Box::new([0u32; ARCADE_WIDTH * ARCADE_HEIGHT]);
-        render_arcade_frame(&machine.bus.shared_ram, machine.bus.video_latch, &machine.bus.roms, &mut arcade);
+        render_arcade_frame(&session.world.picture(), &session.roms, &mut arcade);
         let (width, height) = display.window_size.unwrap_or((1920, 1080));
         let mut presenter = WidePresenter::from_options(&display)?;
-        let picture = presenter.present(&machine, &arcade, width, height);
+        let picture = presenter.present(&session, &arcade, width, height);
         save_png(Path::new(path), picture, width, height).map_err(|e| format!("{path}: {e}"))?;
     }
-    let json = read_scene(&machine).to_json();
+    let json = read_scene(&session).to_json();
     match &options.output {
         Some(path) => std::fs::write(path, json).map_err(|e| format!("{path}: {e}")),
         None => {
@@ -501,11 +498,11 @@ mod tests {
     fn round_one(frames: u64) -> Scene {
         let roms = DigDugRoms::load_from_extracted_dir(Path::new("roms/extracted"))
             .expect("install your own Dig Dug Rev 2 ROMs in roms/extracted");
-        let mut machine = DigDugMachine::new_unbooted(roms);
+        let mut session = Session::new(roms);
         // Coin, start, walk in, then: right 45, wait, pump 20, wait, down 45.
-        let script = parse_script("00 5\n40 6\n00 14\n20 6\n00 504\n02 45\n00 5\n10 20\n00 15\n04 45").unwrap();
-        play(&mut machine, &script, frames);
-        read_scene(&machine)
+        let script = parse_script("00 5\n40 6\n00 14\n20 6\n00 497\n02 45\n00 5\n10 20\n00 15\n04 45").unwrap();
+        play(&mut session, &script, frames);
+        read_scene(&session)
     }
 
     fn row(scene: &Scene, r: usize) -> String {
@@ -556,7 +553,7 @@ mod tests {
     #[test]
     #[ignore = "requires user-supplied Dig Dug Rev 2 ROMs; run with --include-ignored"]
     fn digging_moves_the_player_and_opens_the_tile_map() {
-        let scene = round_one(850);
+        let scene = round_one(843);
         let player = scene.player.as_ref().unwrap();
         assert_eq!((player.x, player.y, player.facing), (113, 156, Some("down")));
         assert!(player.digging);
