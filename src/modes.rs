@@ -1339,6 +1339,29 @@ fn lerp_point(from: (f32, f32), to: (f32, f32), alpha: f32) -> (f32, f32) {
     )
 }
 
+/// Dig Dug's place on the field with his walk evened out. The arcade moves him
+/// two pixels every three or four ticks, which shows as a shake when a camera
+/// glides along beside him. Eased twice, it becomes a steady walk about two
+/// pixels behind. Only for drawing: the game never sees it.
+#[derive(Clone, Copy, Debug)]
+struct Steady {
+    half: (f32, f32),
+    at: (f32, f32),
+}
+
+impl Steady {
+    fn follow(was: Option<Self>, to: (f32, f32), dt: f32) -> Self {
+        let near = |s: &Self| (s.at.0 - to.0).abs() + (s.at.1 - to.1).abs() <= MAX_EASE * 2.0;
+        let Some(s) = was.filter(near) else {
+            return Self { half: to, at: to };
+        };
+        let rate = rate_for_frame(0.35, dt);
+        let ease = |a: (f32, f32), b: (f32, f32)| (a.0 + (b.0 - a.0) * rate, a.1 + (b.1 - a.1) * rate);
+        let half = ease(s.half, to);
+        Self { half, at: ease(s.at, half) }
+    }
+}
+
 /// A per-tick easing rate turned into the rate for a frame of `dt` seconds,
 /// so smoothing looks the same at any frame rate.
 fn rate_for_frame(rate_per_tick: f32, dt: f32) -> f32 {
@@ -1396,6 +1419,8 @@ pub struct ModeRenderer {
     frame_dt: f32,
     /// The player as drawn this frame, eased between ticks.
     eased_player: Option<PlayerView>,
+    /// Evens out his walk for the cameras that follow him.
+    steady: Option<Steady>,
     /// The overview's terrain only changes on game ticks and while orbiting,
     /// so frames in between reuse it and redraw just the characters.
     terrain_cache: Option<TerrainCache>,
@@ -1465,6 +1490,7 @@ impl ModeRenderer {
             clock: 0.0,
             frame_dt: 1.0 / 60.0,
             eased_player: None,
+            steady: None,
             terrain_cache: None,
             voxel_figures: true,
             insets: [0; 4],
@@ -1642,7 +1668,7 @@ impl ModeRenderer {
         self.clock = (self.clock + self.frame_dt * 60.0) % 6000.0;
         let alpha = alpha.clamp(0.0, 1.0);
         // Sprite offsets from this tick's position back toward last tick's.
-        let offsets: Vec<(f32, f32)> = match prev {
+        let mut offsets: Vec<(f32, f32)> = match prev {
             Some(m) => scene
                 .sprites
                 .iter()
@@ -1661,7 +1687,7 @@ impl ModeRenderer {
             None => Vec::new(),
         };
         // The player for the camera, eased between ticks.
-        let eased_player = scene.player.map(|mut p| {
+        let mut eased_player = scene.player.map(|mut p| {
             if let Some(from) = prev.and_then(|m| m.player) {
                 let (x, y) = lerp_point(from, (p.cx, p.cy), alpha);
                 p.cx = x;
@@ -1669,9 +1695,25 @@ impl ModeRenderer {
             }
             p
         });
-        self.eased_player = eased_player;
         let (w, h) = self.size;
         let mode = self.mode;
+        let followed = mode == ViewMode::ThirdPerson
+            || (mode == ViewMode::Voxel && self.voxel_camera == VoxelCamera::Follow);
+        self.steady = eased_player
+            .filter(|_| followed)
+            .map(|p| Steady::follow(self.steady, (p.cx, p.cy), self.frame_dt));
+        if let (Some(p), Some(steady)) = (eased_player.as_mut(), self.steady) {
+            // His picture and shadow move along with him.
+            let by = (steady.at.0 - p.cx, steady.at.1 - p.cy);
+            (p.cx, p.cy) = steady.at;
+            offsets.resize(scene.sprites.len(), (0.0, 0.0));
+            for (offset, sprite) in offsets.iter_mut().zip(&scene.sprites) {
+                if sprite.slot == PLAYER_SPRITE {
+                    *offset = (offset.0 + by.0, offset.1 + by.1);
+                }
+            }
+        }
+        self.eased_player = eased_player;
         // The title screens keep their big letters as part of the 3D ground.
         let on_screen_text = scene.bg_enabled && (scene.in_game || mode != ViewMode::Voxel);
         self.hf.hide_text = on_screen_text;
@@ -2504,6 +2546,44 @@ mod tests {
         let mut out = vec![0u32; 200 * 50];
         draw_counter(&mut out, 200, 50, "240 FPS", 2, 2, 2, 0xFFFFFF);
         assert!(out.iter().filter(|&&p| p == 0xFFFFFF).count() > 40);
+    }
+
+    #[test]
+    fn he_walks_evenly_beside_a_camera_that_follows() {
+        for (mode, camera) in [
+            (ViewMode::ThirdPerson, VoxelCamera::Overview),
+            (ViewMode::Voxel, VoxelCamera::Follow),
+        ] {
+            for frames_per_tick in [1, 2] {
+                let mut scene = synthetic_scene();
+                let mut r = ModeRenderer::new(mode);
+                r.voxel_camera = camera;
+                let mut gaps = Vec::new();
+                for tick in 0..90 {
+                    let prev = Motion::of(&scene);
+                    // As the arcade walks him: two pixels every third tick.
+                    if tick % 3 == 0 {
+                        scene.player.as_mut().unwrap().cy += 2.0;
+                    }
+                    for f in 1..=frames_per_tick {
+                        let part = f as f32 / frames_per_tick as f32;
+                        let dt = 1.0 / 60.0 / frames_per_tick as f32;
+                        r.plan(&scene, Some(&prev), part, dt, false);
+                        let (him, eye) = (r.eased_player.unwrap(), r.smooth_pos.unwrap());
+                        if tick >= 60 {
+                            gaps.push(him.cy - FIELD_TOP as f32 - eye.1);
+                        }
+                    }
+                }
+                let (low, high) = gaps.iter().fold((f32::MAX, f32::MIN), |a, g| (a.0.min(*g), a.1.max(*g)));
+                assert!(high - low < 0.15, "{mode:?} shakes by {} pixels", high - low);
+                // Standing still, he is drawn exactly where he is.
+                for _ in 0..60 {
+                    r.plan(&scene, None, 1.0, 1.0 / 60.0, false);
+                }
+                assert!((r.eased_player.unwrap().cy - scene.player.unwrap().cy).abs() < 0.01);
+            }
+        }
     }
 
     #[test]
