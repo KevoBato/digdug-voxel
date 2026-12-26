@@ -64,7 +64,7 @@ impl Default for Settings {
             chase_zoom: 1.0,
             figures: true,
             detail: true,
-            curve: 0,
+            curve: MAX_CURVE,
             map: true,
             turn_controls: false,
             fullscreen: false,

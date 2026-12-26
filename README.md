@@ -73,7 +73,7 @@ for you.
 | **`M`** | Show or hide the small map in the 3D views |
 | **`V`** | 3D or flat characters |
 | **`N`** | Detailed or plain dirt and rocks in the 3D views, with soft shadows and glow |
-| **`7`** | V-curve: bends the 3D world down into the distance (off, 1, 2 or 3) |
+| **`7`** | V-curve: bends the 3D world down into the distance (off, 1, 2 or 3; starts at 3) |
 | **`T`** | Third-person camera: behind Dig Dug, or fixed so rocks fall down the screen |
 | **`Tab`** | Show or hide the hardware and memory inspector (classic view, in a window) |
 | **`F10`** | Show or hide the frame rate |
