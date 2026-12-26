@@ -4,7 +4,8 @@
 use digdug_re::decomp::{decomp_cpu2_nmi_audio_tick, step_human_cpu0, step_human_cpu1, DecompStats};
 use digdug_re::hardware::{DigDugBus, DigDugMachine};
 use digdug_re::native::sound::{Mood, Sounds};
-use digdug_re::native::{Controls, Rules, Stick, Tables, World};
+use digdug_re::native::compare::Nudge;
+use digdug_re::native::{who, Bonuses, Controls, Rules, Stick, Tables, World};
 use digdug_re::rom::DigDugRoms;
 use digdug_re::z80::{Z80Bus, Z80};
 use std::path::Path;
@@ -127,14 +128,16 @@ impl Old {
         self.cpus[n] = kept;
     }
 
+    fn write(&mut self, all: Vec<(u16, u8)>) {
+        all.into_iter().for_each(|(at, byte)| self.bus.write_byte(0, at, byte));
+    }
+
     fn tick(&mut self, credits: u8, stick: Stick) {
         let raw = 0xC0 | u8::from(!stick.held) << 5 | u8::from(!stick.fire) << 4 | stick.way;
         let bus = &mut self.bus;
         bus.write_byte(0, 0x85A7, credits / 10 << 4 | credits % 10);
         bus.write_byte(0, 0x85A8, raw);
         bus.write_byte(0, 0x85A9, raw);
-        bus.write_byte(0, 0x87CE, 0x99);
-        bus.write_byte(0, 0x87CF, 0x24);
         bus.write_word(0, 0x8900, 0x8800);
         bus.write_word(0, 0x8902, 0x8800);
         self.call(0, 0x0280);
@@ -144,6 +147,24 @@ impl Old {
             // The chip that keeps the scores is always ready.
             self.bus.write_byte(0, 0x9B3D, 0);
         }
+        self.show();
+    }
+
+    /// Brings what moved to the screen, which it would do in the next tick.
+    fn show(&mut self) {
+        self.call(1, 0x0E4C);
+        for at in 0..0x80 {
+            for (from, to) in [(0x9800, 0x8B80), (0x9900, 0x9B80)] {
+                let byte = self.bus.read_byte(1, from + at);
+                self.bus.write_byte(1, to + at, byte);
+            }
+        }
+    }
+
+    fn shown(&mut self, i: u16) -> [u8; 6] {
+        let mut s = [0x8B80, 0x8B81, 0x9380, 0x9381, 0x9B80, 0x9B81].map(|at| self.bus.read_byte(1, at + 2 * i));
+        s[3] = s[3].wrapping_sub(0x37);
+        s
     }
 
     fn play_sounds(&mut self) {
@@ -166,6 +187,29 @@ fn number(name: &str, or: u32) -> u32 {
     std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or)
 }
 
+/// Goes for the nearest monster, and shoots at what is in line.
+fn hunt(world: &World, luck: &mut Luck, stick: Stick) -> Stick {
+    let me = world.sprites[who::DIGGER];
+    let away = |m: &digdug_re::native::Monster| (i32::from(m.x) - i32::from(me.x), i32::from(m.y) - i32::from(me.y));
+    let nearest = world.monsters.iter().filter(|m| !m.gone).map(away).min_by_key(|(x, y)| x.abs() + y.abs());
+    let Some((x, y)) = nearest else { return stick };
+    let in_line = x.abs().min(y.abs()) < 9 && x.abs().max(y.abs()) < 60;
+    let across = if in_line { x.abs() > y.abs() } else if luck.next(24) == 0 { luck.next(2) == 0 } else { matches!(stick.way, 2 | 6) };
+    let mut way = match (across, x > 0, y > 0) {
+        (true, true, _) => 2,
+        (true, false, _) => 6,
+        (false, _, true) => 4,
+        (false, _, false) => 0,
+    };
+    if world.shooting() {
+        way = 8;
+    } else if luck.next(9) != 0 && !in_line {
+        way = stick.way;
+    }
+    let held = (in_line || world.shooting()) && luck.next(4) != 0 && !(stick.held && luck.next(2) == 0);
+    Stick { way, held, fire: held && !stick.held }
+}
+
 /// Made-up players from the title on: every tick, everything is the same.
 #[test]
 #[ignore = "needs roms/extracted"]
@@ -177,13 +221,28 @@ fn the_same_game() {
     for seed in first..first + number("COUNT", 1) {
         let mut luck = Luck(seed.wrapping_mul(0x9E37_79B9) | 1);
         let mut old = Old::new(&roms);
-        let mut new = World::new(tables.clone(), Rules { pause: 0, ..Rules::default() });
+        let mut rules = Rules { pause: 0, ..Rules::default() };
+        if seed % 3 != 1 {
+            rules = Rules {
+                lives: [1, 2, 3, 5][luck.next(4) as usize],
+                difficulty: luck.next(4) as u8,
+                first_bonus: 10_000 * (1 + luck.next(4)),
+                next_bonus: 10_000 * (4 + luck.next(5)),
+                bonuses: [Bonuses::Never, Bonuses::First, Bonuses::Two, Bonuses::Always][luck.next(4) as usize],
+                go_on: luck.next(3) != 0,
+                silent_demo: luck.next(3) == 0,
+                pause: 0,
+            };
+        }
+        let mut new = World::new(tables.clone(), rules);
+        let (mut names, mut entries) = (0, new.best);
+        let hunts = seed % 4 != 0;
         let start = 5 + luck.next(400);
         let (mut credits, mut stick, mut before) = (0u8, Stick::default(), Vec::new());
-        let (mut played, mut best, mut far) = (0, 0, 0);
+        let (mut played, mut demo, mut best, mut far) = (0, 0, 0, 0);
         for tick in 0..number("TICKS", 20_000) {
             if tick >= start && !new.playing {
-                if credits == 0 && luck.next(60) == 0 {
+                if credits == 0 && luck.next(if seed % 6 == 0 { 9000 } else { 60 }) == 0 {
                     credits = 2;
                 } else if credits > 0 && luck.next(90) == 0 {
                     credits -= 1 + luck.next(2).min(u32::from(credits) - 1) as u8;
@@ -192,11 +251,27 @@ fn the_same_game() {
             if luck.next(14) == 0 {
                 stick.way = [0, 2, 4, 6, 8][luck.next(5) as usize];
             }
+            let was_held = stick.held;
             let held = if stick.held { luck.next(8) != 0 } else { luck.next(12) == 0 };
             stick.fire = held && !stick.held;
             stick.held = held;
+            if hunts && new.playing && luck.next(6) != 0 {
+                stick = hunt(&new, &mut luck, Stick { held: was_held, ..stick });
+            }
+            if new.playing && seed % 5 != 0 && luck.next(1500) == 0 {
+                let rare = luck.next(6) == 0;
+                let nudge = match luck.next(6) {
+                    0 | 1 => Nudge::Round(1 + luck.next(if rare { 255 } else { 40 }) as u8),
+                    2 | 3 => Nudge::Score(luck.next(if rare { 99_999 } else { 9_000 }) * 10),
+                    4 => Nudge::Lives(1 + luck.next(12) as u8),
+                    _ => Nudge::Hurry([0x970, 0xA0, 0x10][luck.next(3) as usize]),
+                };
+                old.write(new.nudge(nudge));
+            }
+            old.write(new.rules_memory());
             old.tick(credits, stick);
             new.tick(Controls { credits, stick });
+            demo += u32::from(new.demo);
             let memory = new.as_memory();
             let wrong: Vec<_> = memory.iter().filter(|(at, mask, byte, _)| old.bus.read_byte(0, *at) & mask != *byte).collect();
             if !wrong.is_empty() {
@@ -205,6 +280,14 @@ fn the_same_game() {
                     println!("{at:04X} {name}: ours {byte:02X}, theirs {:02X}, before {was:02X?}", old.bus.read_byte(0, *at) & mask);
                 }
                 panic!("seed {seed} tick {tick}: {} differ, {credits} credits, {stick:?}", wrong.len());
+            }
+            for (i, s) in new.picture().sprites.iter().enumerate() {
+                let mut theirs = old.shown(i as u16);
+                if s.x == 0 && theirs[2] == 0 {
+                    // Off the screen.
+                    theirs[3] = s.y;
+                }
+                assert_eq!([s.code, s.colour, s.x, s.y, s.flip, 0], theirs, "sprite {i:02X} on the screen, seed {seed} tick {tick}");
             }
             assert_eq!(new.latch(), old.bus.video_latch & 0x3B, "backdrop, seed {seed} tick {tick}");
             before = memory;
@@ -215,8 +298,10 @@ fn the_same_game() {
                 assert_eq!(ours, old.voices(), "voices, seed {seed} tick {tick}");
             }
             played += u32::from(new.playing);
+            names += u32::from(new.best != entries);
+            entries = new.best;
             (best, far) = (best.max(new.players[0].score.max(new.players[1].score)), far.max(new.players[0].round));
         }
-        println!("seed {seed}: played {played} ticks, up to round {far} and {best} points");
+        println!("seed {seed}: played {played} ticks, title {demo}, up to round {far} and {best} points, best scores changed {names} times");
     }
 }

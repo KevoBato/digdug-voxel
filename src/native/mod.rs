@@ -2,7 +2,7 @@
 //! read only for its pictures, tables, words and notes.
 mod best;
 #[cfg(feature = "check")]
-mod compare;
+pub mod compare;
 mod demo;
 mod digger;
 mod flow;
@@ -506,7 +506,8 @@ impl World {
             title_begun: false,
             demo: false,
             title: Default::default(),
-            script: Script::default(),
+            // The very first demo begins with a shot.
+            script: Script { stick: Stick::from_script(0), ..Default::default() },
             walking_in: false,
             start_shown: false,
             may_go_on: false,

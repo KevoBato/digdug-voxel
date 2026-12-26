@@ -137,7 +137,8 @@ impl World {
         self.tiles[0x13] = 0x10;
         self.tiles[GROUND].fill(tile::DIRT);
         self.title.walks = WALKS.map(|at| Walk { at, ..Default::default() });
-        (self.title.timer, self.title.pooka_beat, self.title.fygar_beat) = (1, 0, 0);
+        // The pooka's steps start from the last button of the demo.
+        (self.title.timer, self.title.pooka_beat) = (1, self.script.byte);
         self.put_logo();
 
         // Everyone waits at the edge.
@@ -352,7 +353,10 @@ impl World {
         }
         match self.title.counter {
             0x07 => {
-                self.sprites[who::FLOWERS..who::FLOWERS + 4].iter_mut().for_each(|s| s.put(0, 0));
+                for at in who::FLOWERS..who::FLOWERS + 4 {
+                    self.sprites[at].put(0, 0);
+                    self.shown[at].put(0, 0);
+                }
                 self.write_title_line(0x19C, 0x0A72, 7);
             }
             0x0B => self.write_title_line(0x0FA, 0x0A8B, 17),
@@ -468,7 +472,8 @@ impl World {
         (t.round, t.other_round) = (self.players[0].round, self.players[1].round);
         t.counter = WAITS;
         t.demos = t.demos.wrapping_add(1);
-        self.script = Script::new(DEMOS[usize::from(t.demos & 1)], DEMO_LINES);
+        let demo = DEMOS[usize::from(t.demos & 1)];
+        self.script.start(demo, DEMO_LINES);
     }
 
     fn show_best(&mut self) {

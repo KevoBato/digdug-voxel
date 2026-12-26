@@ -13,7 +13,50 @@ fn score_bytes(score: u32) -> [u8; 3] {
     [d[0] | d[1] << 4, d[2] | d[3] << 4, d[4] | d[5] << 4]
 }
 
+/// Something changed by hand, to see what is hard to get to.
+#[derive(Clone, Copy, Debug)]
+pub enum Nudge {
+    Round(u8),
+    Score(u32),
+    Lives(u8),
+    /// Until everything hurries.
+    Hurry(u16),
+}
+
 impl World {
+    /// Changes it for whoever plays. Gives where the original keeps it.
+    pub fn nudge(&mut self, n: Nudge) -> Vec<(u16, u8)> {
+        let turn = self.turn as u16;
+        match n {
+            Nudge::Round(round) => {
+                self.player().round = round;
+                vec![(0x840D + turn, round)]
+            }
+            Nudge::Score(score) => {
+                self.player().score = score;
+                (0..3).map(|i| (0x8414 + 3 * turn + i, score_bytes(score)[usize::from(i)])).collect()
+            }
+            Nudge::Lives(lives) => {
+                self.player().lives = lives;
+                vec![(0x840A + turn, lives)]
+            }
+            Nudge::Hurry(left) => {
+                self.life.hurry = left;
+                let [low, high] = left.to_le_bytes();
+                vec![(0x8625, low), (0x8626, high)]
+            }
+        }
+    }
+
+    /// Where the original keeps the rules.
+    pub fn rules_memory(&self) -> Vec<(u16, u8)> {
+        let r = &self.rules;
+        let digits = |points: u32| [(points / 1000 % 10) as u8, (points / 10_000 % 10) as u8];
+        let ([a, b], [c, d]) = (digits(r.first_bonus), digits(r.next_bonus));
+        let switches = 0x24 | r.difficulty >> 1 | (r.difficulty & 1) << 1 | u8::from(!r.go_on) << 3 | u8::from(r.silent_demo) << 4;
+        vec![(0x8409, r.lives), (0x85AA, a), (0x85AB, b), (0x85AC, c), (0x85AD, d), (0x87C0, r.bonuses as u8), (0x87CF, switches), (0x898D, r.difficulty)]
+    }
+
     /// Addresses, which bits count, what the original has there and its name.
     pub fn as_memory(&self) -> Vec<(u16, u8, u8, String)> {
         let mut out = Vec::new();
@@ -44,6 +87,14 @@ impl World {
             for (n, b) in score_bytes(p.score).into_iter().enumerate() {
                 put(0x8414 + 3 * i + n as u16, 0xFF, b, format!("score {i}.{n}"));
             }
+        }
+        for (i, e) in self.best.iter().rev().enumerate() {
+            let at = 0x89A0 + 3 * i as u16;
+            for (n, b) in score_bytes(e.score).into_iter().rev().enumerate() {
+                put(at + n as u16, 0xFF, b, format!("best {i} score"));
+                put(at + 16 + n as u16, 0xFF, e.name[n], format!("best {i} name"));
+            }
+            put(0x89C0 + i as u16, 0xFF, e.round, format!("best {i} round"));
         }
         put(0x840F, 0xFF, self.level, "level".into());
         put(0x8410, 0xFF, self.pace, "pace".into());

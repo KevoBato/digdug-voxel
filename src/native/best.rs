@@ -98,13 +98,12 @@ fn letter_tile(letter: u8) -> Option<u8> {
 
 impl World {
     pub(super) fn run_naming(&mut self) {
-        if self.name_due && !self.name_held {
-            if self.naming.part == Part::Idle {
-                self.hide_all_sprites();
-                self.begin_naming();
-            }
-            self.go_on_naming();
+        if self.name_due && !self.name_held && self.naming.part == Part::Idle {
+            self.hide_all_sprites();
+            self.begin_naming();
         }
+        // Once begun it goes on to its end.
+        self.go_on_naming();
         if !self.name_due && std::mem::take(&mut self.draw_best) {
             self.draw_table(None);
         }

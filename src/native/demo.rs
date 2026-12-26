@@ -2,8 +2,9 @@
 use super::*;
 
 impl Script {
-    pub(super) fn new(at: usize, lines: u8) -> Self {
-        Self { at, lines, ..Default::default() }
+    /// The stick stays as it was until the first line is read.
+    pub(super) fn start(&mut self, at: usize, lines: u8) {
+        *self = Self { at, lines, stick: self.stick, ..Default::default() };
     }
 
     /// False once there is nothing more.
@@ -43,7 +44,7 @@ impl World {
         if !p.walk_begun {
             if self.sounding(cue::START) {
                 self.player().walk_begun = true;
-                self.script = Script::new(WALK_IN.0, WALK_IN.1);
+                self.script.start(WALK_IN.0, WALK_IN.1);
                 self.plant_flowers();
             }
             return self.mend_corners();
