@@ -4,6 +4,13 @@ An unofficial fan project, not affiliated with or endorsed by Bandai Namco.
 
 **You need your own ROMs.** Nothing here includes them: use your MAME `digdug.zip` (Rev 2).
 
+## New in v0.6.0
+
+- New detailed models for Dig Dug, Pooka and Fygar, with four cubes for each arcade pixel
+- Detailed dirt, tunnel walls and rocks in the 3D views, with shadows, glow, and crumbs that fly when you dig. N, or "Dirt and rocks" in the menu, switches back to the plain look, which is faster
+- A new third-person camera that never spins: left is left, right is right, and rocks fall down the screen. T, or "3rd person" in the menu, switches to the camera that follows behind him
+- In first person and with the camera behind him, each push turns Dig Dug once, and quick taps are no longer missed
+
 ## New in v0.5.0
 
 - A Linux AppImage with sound, controllers, full screen and graphics card drawing, for desktops and Batocera
