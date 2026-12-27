@@ -10,6 +10,7 @@ use crate::frame_clock::{FpsMeter, MAX_CATCH_UP, TICK_HZ};
 use crate::gpu::Gpu;
 use crate::session::{Session, INPUT_FIRE};
 use crate::hd3d::{refresh_scene, Hd3d};
+use crate::high_scores::{self, HighScores};
 use crate::menu::{self, Action, Menu, Presses, Starter};
 use crate::modes::{counter_overlays, ModeRenderer, Motion, Overlay, RelativeControls, ViewMode, VoxelCamera};
 use crate::pad::{self, PadState};
@@ -66,6 +67,7 @@ pub struct Game {
     settings: Settings,
     saved: Settings,
     settings_file: PathBuf,
+    high_scores: HighScores,
     menu: Menu,
     presses: Presses,
     starter: Option<Starter>,
@@ -85,13 +87,17 @@ pub struct Game {
 }
 
 impl Game {
-    /// Settings are kept in `folder`, where a `texture_pack` folder is also
+    /// Settings and high scores are kept in `folder`, where a `texture_pack` folder is also
     /// used if there is one.
     pub fn new(roms: DigDugRoms, folder: &Path) -> Self {
         let mut session = Session::new(roms);
         let settings_file = folder.join(settings::FILE);
         let settings = Settings::load(&settings_file);
         set_rules(&mut session, &settings, false);
+        let high_scores = HighScores::open(&folder.join(high_scores::FILE));
+        if let Some(best) = high_scores.best() {
+            session.world.set_best(best);
+        }
         let pack = Some(folder.join("texture_pack")).filter(|p| p.is_dir());
         let options = DisplayOptions { texture_pack: pack.clone(), ..DisplayOptions::default() };
         let wide = WidePresenter::from_options(&options).unwrap_or_else(|e| {
@@ -117,6 +123,7 @@ impl Game {
             saved: settings.clone(),
             settings,
             settings_file,
+            high_scores,
             menu: Menu::for_touch(),
             presses: Presses::default(),
             starter: None,
@@ -301,6 +308,7 @@ impl Game {
                 }
             }
             self.session.tick();
+            self.high_scores.keep(&self.session.world.best);
             self.audio.push_frame(&self.session.voices, &self.session.roms.sound_wavetable);
             // The scene also says which way Dig Dug faces.
             if self.renderer.mode.is_3d() {

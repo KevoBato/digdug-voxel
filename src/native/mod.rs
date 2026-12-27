@@ -20,6 +20,7 @@ pub mod watch;
 use std::sync::Arc;
 
 use crate::rom::DigDugRoms;
+pub use best::Entry;
 use best::Naming;
 use sound::{cue, Mood, Sounds};
 
@@ -536,11 +537,16 @@ impl World {
     /// A new title with other rules, and the best scores from before.
     pub fn restarted(&self, rules: Rules) -> Self {
         let mut w = Self::new(self.tables.clone(), rules);
-        w.best = self.best;
-        w.best_score = w.best[0].score;
-        w.write_high_score();
-        w.draw_best_score();
+        w.set_best(self.best);
         w
+    }
+
+    /// Puts best scores from before on the table.
+    pub fn set_best(&mut self, best: [Entry; 5]) {
+        self.best = best;
+        self.best_score = best[0].score;
+        self.write_high_score();
+        self.draw_best_score();
     }
 
     /// Goes on by a sixtieth of a second. The sounds are played apart.

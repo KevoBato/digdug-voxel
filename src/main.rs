@@ -13,6 +13,7 @@ use digdug_re::session::{
     INPUT_START2,
 };
 use digdug_re::hd3d::{refresh_scene, Hd3d};
+use digdug_re::high_scores::{self, HighScores};
 use digdug_re::menu::{self, Action, Menu, Presses, Starter};
 use digdug_re::modes::{
     MAX_CURVE,
@@ -543,6 +544,10 @@ fn main() {
     let mut renderer = ModeRenderer::new(mode);
     settings.apply(&mut renderer);
     set_rules(&mut session, &settings, false);
+    let mut high_scores = HighScores::open(&settings_file.with_file_name(high_scores::FILE));
+    if let Some(best) = high_scores.best() {
+        session.world.set_best(best);
+    }
     let mut scene = Scene::new();
     let mut mode_fb = vec![0u32; VIEW3D_W * VIEW3D_H];
     let mut relative = RelativeControls::default();
@@ -975,6 +980,9 @@ fn main() {
                 }
             }
             session.tick();
+            if !test_window_frames {
+                high_scores.keep(&session.world.best);
+            }
             audio.push_frame(&session.voices, &session.roms.sound_wavetable);
             if in_3d {
                 prev_motion = Some(Motion::of(&scene));

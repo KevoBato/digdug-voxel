@@ -103,6 +103,8 @@ The menu also sets the volume, picture, frame rate limit, lives, difficulty, thi
 zone. Lives and difficulty change with the next new game. Settings are kept in `digdug-settings.txt`,
 which on Linux is in `~/.local/share/digdug-voxel`.
 
+The best scores are kept in `digdug-highscores.txt` beside it; delete that file to start the table afresh.
+
 ### Command-line options
 
 | Option | Effect |
@@ -278,6 +280,7 @@ in `ios/simulator-test.sh` pictures are not the game's doing.
 | [`src/native/`](src/native) | The game itself, and `compare.rs`, which lays it out as the older version did |
 | [`src/session.rs`](src/session.rs) | Buttons, credits, sound and restarts around the game |
 | [`src/video.rs`](src/video.rs) | The upright `224x288` picture and the `[Tab]` inspector |
+| [`src/high_scores.rs`](src/high_scores.rs) | Keeps the best scores in a file |
 | [`src/audio.rs`](src/audio.rs) | Plays the three voices |
 | [`src/rom.rs`](src/rom.rs) | Runtime loader, `digdug.zip` auto-extractor, and ROT90 tile/sprite/PROM decoder |
 | [`src/menu.rs`](src/menu.rs) | In-game menu for keyboard, controller and touch |
