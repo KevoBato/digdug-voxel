@@ -29,6 +29,7 @@ enum { DD_PLAYING = 1, DD_MENU_OPEN = 2 };
 DdApp *dd_open(const char *folder, char *error, size_t size);
 bool dd_install_zip(const char *zip, const char *folder, char *error, size_t size);
 int32_t dd_frame(DdApp *app, const DdInput *input, float dt, uint32_t w, uint32_t h, char *error, size_t size);
+void dd_lost(DdApp *app);
 void dd_pause(DdApp *app);
 DdSynth *dd_synth(DdApp *app);
 void dd_sound(DdSynth *synth, float *out, uint32_t count);

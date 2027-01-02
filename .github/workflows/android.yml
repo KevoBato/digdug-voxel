@@ -1,0 +1,36 @@
+name: Android app
+
+on:
+  push:
+    branches: [android-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Build for 64-bit ARM
+        run: android/build.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DigDug-android
+          path: target/android/DigDug.apk
+          if-no-files-found: error
+      # The emulator runs on the computer's own kind of processor.
+      - name: Build for the emulator
+        run: ABIS=x86_64 android/build.sh
+      - name: Draw in the emulator, without ROMs
+        run: android/emulator-test.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: emulator-pictures
+          path: target/emulator

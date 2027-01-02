@@ -1,5 +1,6 @@
-//! What the iPhone app (`ios/main.m`) calls. `ios/digdug.h` declares the same.
-//! All of it runs on the main thread, except `dd_sound`.
+//! What the iPhone app (`ios/main.m`) and the Android app (`android/bridge.c`)
+//! call. `ios/digdug.h` declares the same. Only one call may run at a time,
+//! except `dd_sound`.
 use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
 
@@ -122,6 +123,16 @@ pub unsafe extern "C" fn dd_frame(
         app.game.draw(gpu);
     }
     i32::from(app.game.playing()) | i32::from(app.game.menu_open()) << 1
+}
+
+/// Call when the system took the OpenGL context away, before drawing in a new one.
+///
+/// # Safety
+/// `app` must come from `dd_open`.
+#[no_mangle]
+pub unsafe extern "C" fn dd_lost(app: *mut App) {
+    (*app).gpu = None;
+    (*app).game.redraw();
 }
 
 /// Call when the app leaves the screen.

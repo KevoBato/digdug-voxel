@@ -6,13 +6,13 @@
 //! Mac); the caller then keeps drawing on the processor. On iOS the same code
 //! draws through OpenGL ES 3.0, in a view the app provides.
 
-#[cfg(any(windows, target_os = "ios", target_os = "linux"))]
+#[cfg(any(windows, target_os = "ios", target_os = "android", target_os = "linux"))]
 pub use card::Gpu;
 
-#[cfg(not(any(windows, target_os = "ios", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "ios", target_os = "android", target_os = "linux")))]
 pub use stub::Gpu;
 
-#[cfg(not(any(windows, target_os = "ios", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "ios", target_os = "android", target_os = "linux")))]
 mod stub {
     use crate::modes::{Heightfield, Plan};
 
@@ -47,7 +47,7 @@ mod stub {
 }
 
 /// The older OpenGL functions, which Windows has in its own library.
-#[cfg(any(target_os = "ios", target_os = "linux"))]
+#[cfg(any(target_os = "ios", target_os = "android", target_os = "linux"))]
 #[allow(non_snake_case)]
 mod older {
     use std::ffi::c_void;
@@ -73,8 +73,9 @@ mod older {
     pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
     pub const GL_UNSIGNED_INT: u32 = 0x1405;
 
-    #[cfg(target_os = "ios")]
-    #[link(name = "OpenGLES", kind = "framework")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg_attr(target_os = "ios", link(name = "OpenGLES", kind = "framework"))]
+    #[cfg_attr(target_os = "android", link(name = "GLESv3"))]
     extern "C" {
         pub fn glBindTexture(target: u32, texture: u32);
         pub fn glBlendFunc(from: u32, to: u32);
@@ -147,7 +148,7 @@ mod older {
     }
 }
 
-#[cfg(any(windows, target_os = "ios", target_os = "linux"))]
+#[cfg(any(windows, target_os = "ios", target_os = "android", target_os = "linux"))]
 mod card {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr};
@@ -160,7 +161,7 @@ mod card {
     #[cfg(windows)]
     use windows_sys::Win32::Graphics::OpenGL::*;
 
-    #[cfg(any(target_os = "ios", target_os = "linux"))]
+    #[cfg(any(target_os = "ios", target_os = "android", target_os = "linux"))]
     use super::older::*;
 
     use crate::detail::{self, Detail};
@@ -170,9 +171,11 @@ mod card {
     use crate::scene::{EYE_BLACK, FIELD_ROWS, FIELD_TOP, H, W};
     use crate::terrain_mesh;
 
-    const BGRA: u32 = 0x80E1;
+    /// The order of a pixel's bytes: BGRA. OpenGL ES only has RGBA for certain,
+    /// so on Android `upload` has the card swap red and blue as it reads.
+    const BGRA: u32 = if cfg!(target_os = "android") { 0x1908 } else { 0x80E1 };
     /// How pictures are kept: Apple takes BGRA pixels only for plain RGBA.
-    const STORED: i32 = if cfg!(target_os = "ios") { 0x1908 } else { 0x8058 };
+    const STORED: i32 = if cfg!(any(target_os = "ios", target_os = "android")) { 0x1908 } else { 0x8058 };
     const CLAMP_TO_EDGE: i32 = 0x812F;
     const TEXTURE_MAX_LEVEL: u32 = 0x813D;
     const TEXTURE0: u32 = 0x84C0;
@@ -195,13 +198,15 @@ mod card {
         wglGetProcAddress(name.as_ptr()).filter(|f| !matches!(*f as usize as isize, -1..=3))
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     unsafe fn find(name: &'static str) -> Option<unsafe extern "system" fn() -> isize> {
         extern "C" {
             fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
         }
-        // Apple's RTLD_DEFAULT: look in everything already loaded.
-        let found = dlsym(-2isize as *mut c_void, name.as_ptr().cast());
+        // RTLD_DEFAULT, which Apple and Android number differently: look in
+        // everything already loaded.
+        let everywhere = if cfg!(target_os = "ios") { -2isize } else { 0 };
+        let found = dlsym(everywhere as *mut c_void, name.as_ptr().cast());
         (!found.is_null()).then(|| std::mem::transmute(found))
     }
 
@@ -622,7 +627,7 @@ void main() {
         }
 
         /// Copies the finished frame to the window.
-        #[cfg_attr(target_os = "ios", allow(dead_code))]
+        #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
         unsafe fn show(&self, gl: &Gl) {
             let (w, h) = self.size;
             (gl.glBindFramebuffer)(DRAW_FRAMEBUFFER, 0);
@@ -674,7 +679,7 @@ void main() {
         context: HGLRC,
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     struct Surface;
 
     #[cfg(target_os = "linux")]
@@ -682,7 +687,7 @@ void main() {
 
     pub struct Gpu {
         gl: Gl,
-        #[cfg_attr(target_os = "ios", allow(dead_code))]
+        #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
         surface: Surface,
         name: String,
         terrain: Program,
@@ -733,7 +738,7 @@ void main() {
     impl Gpu {
         /// Takes over the OpenGL ES 3.0 context current on this thread, which
         /// must stay current for every later call.
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         pub fn current() -> Result<Self, String> {
             // SAFETY: the caller made a context current.
             unsafe { Self::set_up(Surface) }
@@ -837,7 +842,7 @@ void main() {
             glDepthFunc(GL_LESS);
             let [ground, beyond, pack, arcade, picture, atlas] = t;
             // On iOS the app has its own, shown only when it is finished.
-            let canvas = (!cfg!(target_os = "ios")).then(|| Canvas::new(&gl));
+            let canvas = (!cfg!(any(target_os = "ios", target_os = "android"))).then(|| Canvas::new(&gl));
             Ok(Self {
                 gl,
                 surface,
@@ -1023,6 +1028,9 @@ void main() {
             let mut raw = vec![0u32; w * h];
             // SAFETY: `raw` holds w * h 4-byte pixels.
             unsafe { glReadPixels(0, 0, w as i32, h as i32, BGRA, GL_UNSIGNED_BYTE, raw.as_mut_ptr().cast()) };
+            if cfg!(target_os = "android") {
+                raw.iter_mut().for_each(|p| *p = *p & 0xFF00_FF00 | (*p & 0xFF) << 16 | *p >> 16 & 0xFF);
+            }
             raw.chunks(w).rev().flatten().map(|p| p & 0xFFFFFF).collect()
         }
 
@@ -1493,6 +1501,11 @@ void main() {
         glBindTexture(GL_TEXTURE_2D, texture);
         let (level, w, h) = (level as i32, w as i32, h as i32);
         glTexImage2D(GL_TEXTURE_2D, level, STORED, w, h, 0, BGRA, GL_UNSIGNED_BYTE, pixels.as_ptr().cast());
+        if cfg!(target_os = "android") {
+            // Red is read from blue, and blue from red.
+            glTexParameteri(GL_TEXTURE_2D, 0x8E42, 0x1905);
+            glTexParameteri(GL_TEXTURE_2D, 0x8E44, 0x1903);
+        }
     }
 
     /// Compiles a program and describes its corners: `sizes` lists how many
@@ -1509,7 +1522,7 @@ void main() {
         let id = (gl.glCreateProgram)();
         for (kind, source) in [(VERTEX_SHADER, vertex), (FRAGMENT_SHADER, fragment)] {
             let shader = (gl.glCreateShader)(kind);
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             let source = &source.replace(
                 "#version 330",
                 "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;",

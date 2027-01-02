@@ -1,5 +1,6 @@
 //! The game for a phone: one step per screen refresh, driven by the app that
-//! owns the screen, touches, controller and speaker (`ios/` for iPhones).
+//! owns the screen, touches, controller and speaker (`ios/` for iPhones,
+//! `android/` for Android).
 //! Everything is drawn by the graphics card.
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -152,6 +153,11 @@ impl Game {
 
     pub fn settings(&mut self) -> &mut Settings {
         &mut self.settings
+    }
+
+    /// Forgets what the graphics card was sent before.
+    pub fn redraw(&mut self) {
+        self.stale = true;
     }
 
     /// Call when the app leaves the screen: opens the menu if a game is on,

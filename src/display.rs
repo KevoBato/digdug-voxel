@@ -208,7 +208,7 @@ impl WidePresenter {
 
 /// Shows a finished picture in the window without the graphics card, as large
 /// as fits with its shape kept.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn show_scaled(window: &mut minifb::Window, pixels: &[u32], w: usize, h: usize) -> minifb::Result<()> {
     // On Linux minifb 0.27 writes outside its picture when it scales one to
     // fit, so give it one of the window's own size.
@@ -223,7 +223,7 @@ pub fn show_scaled(window: &mut minifb::Window, pixels: &[u32], w: usize, h: usi
 }
 
 /// How minifb should scale what `show_scaled` gives it.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub const SCALE_MODE: minifb::ScaleMode =
     if cfg!(target_os = "linux") { minifb::ScaleMode::Stretch } else { minifb::ScaleMode::AspectRatioStretch };
 
